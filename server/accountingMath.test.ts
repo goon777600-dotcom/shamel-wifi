@@ -19,6 +19,14 @@ describe("accountingMath", () => {
     expect(centsToMoney(10050n)).toBe("100.50");
   });
 
+  it("يقبل الأرقام العربية والفواصل والمسافات ويحولها بسلاسة", () => {
+    expect(moneyToCents("30,000")).toBe(3000000n);
+    expect(moneyToCents(" 30000 ")).toBe(3000000n);
+    expect(moneyToCents("٣٠٠٠٠")).toBe(3000000n);
+    expect(moneyToCents("٥٠٬٠٠٠")).toBe(5000000n);
+    expect(moneyToCents("20000.50")).toBe(2000050n);
+  });
+
   it("يحسب إجمالي بند الفاتورة دون أخطاء كسور عائمة", () => {
     const total = calculateLineTotal(moneyToCents("12.50"), quantityToMillis("2.000"));
     expect(centsToMoney(total)).toBe("25.00");

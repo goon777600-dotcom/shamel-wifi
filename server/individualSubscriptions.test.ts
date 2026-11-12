@@ -5,6 +5,7 @@ const state = vi.hoisted(() => ({
   inserts: [] as Array<{ table: unknown; values: Record<string, unknown> }>,
   updates: [] as Array<{ table: unknown; values: Record<string, unknown> }>,
   charge: { id: 501, accountId: 88, currencyCode: "YER", amount: "4000.00", paidAmount: "0.00", discountAmount: "0.00", description: "اشتراك إنترنت", chargedAt: new Date("2026-08-25T09:00:00Z"), notes: null, status: "unpaid" },
+  charges: null as Array<Record<string, unknown>> | null,
 }));
 
 vi.mock("./db", () => {
@@ -22,15 +23,17 @@ vi.mock("./db", () => {
         const rows = table === individualSubscriptionAccounts
           ? [{ id: 88, name: "خالد الخضر", status: "active" }]
           : table === individualSubscriptionCharges
-            ? [state.charge]
+            ? (state.charges ? state.charges : [state.charge])
             : table === currencies
               ? [{ code: "YER" }]
               : [];
-        return {
-          where: () => ({ limit: async () => rows }),
-          orderBy: async () => rows,
+        const queryObj: any = {
+          where: () => queryObj,
+          orderBy: () => queryObj,
           limit: async () => rows,
+          then: (resolve: any, reject?: any) => Promise.resolve(rows).then(resolve, reject),
         };
+        return queryObj;
       },
     }),
     execute: async () => [],
@@ -52,6 +55,7 @@ describe("حسابات اشتراكات الأفراد المستقلة", () => 
   beforeEach(() => {
     state.inserts.splice(0);
     state.updates.splice(0);
+    state.charges = null;
     state.charge = { id: 501, accountId: 88, currencyCode: "YER", amount: "4000.00", paidAmount: "0.00", discountAmount: "0.00", description: "اشتراك إنترنت", chargedAt: new Date("2026-08-25T09:00:00Z"), notes: null, status: "unpaid" };
   });
 
@@ -111,5 +115,89 @@ describe("حسابات اشتراكات الأفراد المستقلة", () => 
     expect(insertedTables).not.toContain(cashBalances);
     expect(state.updates.some(row => row.table === individualSubscriptionCharges && row.values.amount === "5000.00")).toBe(true);
     expect(state.updates.some(row => row.table === individualSubscriptionCharges && row.values.discountAmount === "500.00")).toBe(true);
+  });
+
+  it("يقبل دفعة جزئية (مثلاً 30,000 من أصل 50,000) ويضع الحالة جزئي ويدرج المبلغ في الصندوق", async () => {
+    state.charge = {
+      id: 501,
+      accountId: 88,
+      currencyCode: "YER",
+      amount: "50000.00",
+      paidAmount: "0.00",
+      discountAmount: "0.00",
+      description: "اشتراك إنترنت 50 ألف",
+      chargedAt: new Date("2026-08-25T09:00:00Z"),
+      notes: null,
+      status: "unpaid",
+    };
+
+    const res = await recordIndividualSubscriptionPayment(7, {
+      accountId: 88,
+      chargeId: 501,
+      amount: "30,000", // with comma
+      paymentDate: new Date("2026-08-25T11:00:00Z"),
+    });
+
+    expect(res.amount).toBe("30000.00");
+    expect(res.status).toBe("partial");
+
+    const payment = state.inserts.find(row => row.table === individualSubscriptionPayments)?.values;
+    const movement = state.inserts.find(row => row.table === individualSubscriptionCashMovements)?.values;
+    expect(payment).toMatchObject({ accountId: 88, chargeId: 501, amount: "30000.00", currencyCode: "YER" });
+    expect(movement).toMatchObject({ direction: "in", type: "payment", amount: "30000.00", currencyCode: "YER" });
+
+    // Status on charge must be 'partial' and paidAmount must be '30000.00'
+    const chargeUpdate = state.updates.find(row => row.table === individualSubscriptionCharges);
+    expect(chargeUpdate?.values).toMatchObject({ paidAmount: "30000.00", status: "partial" });
+  });
+
+  it("يوزع سداد 30,000 تلقائياً على اشتراكين (25,000 + 25,000) فيغلق الأول ويجعل الثاني جزئياً", async () => {
+    state.charges = [
+      {
+        id: 101,
+        accountId: 88,
+        currencyCode: "YER",
+        amount: "25000.00",
+        paidAmount: "0.00",
+        discountAmount: "0.00",
+        description: "اشتراك الشهر الأول",
+        chargedAt: new Date("2026-08-01T09:00:00Z"),
+        notes: null,
+        status: "unpaid",
+      },
+      {
+        id: 102,
+        accountId: 88,
+        currencyCode: "YER",
+        amount: "25000.00",
+        paidAmount: "0.00",
+        discountAmount: "0.00",
+        description: "اشتراك الشهر الثاني",
+        chargedAt: new Date("2026-09-01T09:00:00Z"),
+        notes: null,
+        status: "unpaid",
+      },
+    ];
+
+    // Pay 30,000 with auto allocation (chargeId omitted / null)
+    const res = await recordIndividualSubscriptionPayment(7, {
+      accountId: 88,
+      amount: "30000",
+      paymentDate: new Date("2026-09-02T10:00:00Z"),
+    });
+
+    expect(res.amount).toBe("30000.00");
+
+    const payments = state.inserts.filter(row => row.table === individualSubscriptionPayments);
+    expect(payments.length).toBe(2);
+    // First charge gets 25,000 (fully paid)
+    expect(payments[0].values).toMatchObject({ chargeId: 101, amount: "25000.00" });
+    // Second charge gets remaining 5,000 (partial)
+    expect(payments[1].values).toMatchObject({ chargeId: 102, amount: "5000.00" });
+
+    // Updates on charges
+    const updates = state.updates.filter(row => row.table === individualSubscriptionCharges);
+    expect(updates[0].values).toMatchObject({ paidAmount: "25000.00", status: "paid" });
+    expect(updates[1].values).toMatchObject({ paidAmount: "5000.00", status: "partial" });
   });
 });

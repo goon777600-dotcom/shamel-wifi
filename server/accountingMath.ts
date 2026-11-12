@@ -2,8 +2,19 @@ const MONEY_PATTERN = /^\d+(?:\.\d{1,2})?$/;
 const RATE_PATTERN = /^\d+(?:\.\d{1,6})?$/;
 const QUANTITY_PATTERN = /^\d+(?:\.\d{1,3})?$/;
 
+export function normalizeNumberString(val: unknown): string {
+  if (typeof val === "number") return val.toString();
+  if (typeof val !== "string") return String(val ?? "");
+  return val
+    .trim()
+    .replace(/[,،\u066C\s]/g, "")
+    .replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d).toString())
+    .replace(/[۰-۹]/g, d => "۰۱۲۳۴۵۶۷۸۹".indexOf(d).toString())
+    .replace(/[٫\u066B]/g, ".");
+}
+
 function parseFixed(value: string, scale: number, pattern: RegExp, label: string): bigint {
-  const normalized = value.trim();
+  const normalized = normalizeNumberString(value);
   if (!pattern.test(normalized)) {
     throw new Error(`${label} غير صالح`);
   }

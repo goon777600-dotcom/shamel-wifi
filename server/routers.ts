@@ -1,6 +1,7 @@
 import { COOKIE_NAME } from "@shared/const";
 import { parse as parseCookie } from "cookie";
 import { z } from "zod";
+import { normalizeNumberString } from "./accountingMath";
 import {
   createAccountCategory,
   createBackupSnapshot,
@@ -87,7 +88,11 @@ import {
 export const CONTACT_TYPES = ["customer", "grocery", "supplier", "employee", "other"] as const;
 const contactTypeSchema = z.enum(CONTACT_TYPES);
 const currencyCodeSchema = z.enum(["YER", "SAR", "USD"]);
-const decimalSchema = (maxDecimals: number, label: string) => z.string().max(16, `${label} كبير جداً`).regex(new RegExp(`^\\d+(?:\\.\\d{1,${maxDecimals}})?$`), `أدخل ${label} صحيحاً`);
+const decimalSchema = (maxDecimals: number, label: string) =>
+  z.preprocess(
+    val => (typeof val === "string" || typeof val === "number" ? normalizeNumberString(val) : val),
+    z.string().max(16, `${label} كبير جداً`).regex(new RegExp(`^\\d+(?:\\.\\d{1,${maxDecimals}})?$`), `أدخل ${label} صحيحاً`),
+  );
 const moneySchema = decimalSchema(2, "مبلغاً من منزلتين عشريتين كحد أقصى").refine(value => Number.isFinite(Number(value)) && Number(value) > 0, "يجب أن يكون المبلغ أكبر من صفر");
 const nonNegativeMoneySchema = decimalSchema(2, "مبلغاً من منزلتين عشريتين كحد أقصى").refine(value => Number.isFinite(Number(value)) && Number(value) >= 0, "أدخل مبلغاً صحيحاً");
 const rateSchema = decimalSchema(6, "سعر صرف").refine(value => Number.isFinite(Number(value)) && Number(value) > 0, "يجب أن يكون سعر الصرف أكبر من صفر");
@@ -297,7 +302,7 @@ export const appRouter = router({
       .input(
         z.object({
           accountId: z.number().int().positive(),
-          chargeId: z.number().int().positive(),
+          chargeId: z.number().int().nonnegative().optional().nullable(),
           amount: moneySchema,
           paymentDate: dateSchema,
           notes: z.string().trim().max(3000).optional(),

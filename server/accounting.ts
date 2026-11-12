@@ -885,30 +885,139 @@ export async function createIndividualSubscriptionCharge(
 
 export async function recordIndividualSubscriptionPayment(
   userId: number,
-  input: { accountId: number; chargeId: number; amount: string; paymentDate: Date; notes?: string },
+  input: { accountId: number; chargeId?: number | null; amount: string; paymentDate: Date; notes?: string },
 ) {
   const amountCents = moneyToCents(input.amount);
   if (amountCents <= 0n) throw new Error("أدخل مبلغ قبض أكبر من صفر");
   const db = await requireDb();
   return db.transaction(async tx => {
-    await tx.execute(sql`SELECT ${individualSubscriptionCharges.id} FROM ${individualSubscriptionCharges} WHERE ${eq(individualSubscriptionCharges.id, input.chargeId)} FOR UPDATE`);
-    const chargeRows = await tx.select().from(individualSubscriptionCharges).where(and(eq(individualSubscriptionCharges.id, input.chargeId), eq(individualSubscriptionCharges.accountId, input.accountId))).limit(1);
-    const charge = chargeRows[0];
-    if (!charge) throw new Error("مبلغ الاشتراك المحدد لا يتبع هذا الحساب");
-    if (charge.status === "cancelled") throw new Error("لا يمكن تسجيل قبض على مبلغ اشتراك ملغي");
-    const remainingCents = moneyToCents(charge.amount) - moneyToCents(charge.paidAmount) - moneyToCents(charge.discountAmount);
-    if (amountCents > remainingCents) throw new Error("مبلغ القبض أكبر من المتبقي على الاشتراك");
     const account = await getIndividualSubscriptionAccount(tx, input.accountId);
-    await lockIndividualSubscriptionCashCurrencies(tx, [charge.currencyCode]);
-    const paymentResult = await tx.insert(individualSubscriptionPayments).values({ accountId: input.accountId, chargeId: input.chargeId, currencyCode: charge.currencyCode, amount: centsToMoney(amountCents), paymentDate: input.paymentDate, notes: input.notes?.trim() || null, createdByUserId: userId });
-    const paymentId = Number(paymentResult[0].insertId);
-    const newPaidCents = moneyToCents(charge.paidAmount) + amountCents;
-    const newStatus = getIndividualChargeStatus(moneyToCents(charge.amount), newPaidCents, moneyToCents(charge.discountAmount));
-    await tx.update(individualSubscriptionCharges).set({ paidAmount: centsToMoney(newPaidCents), status: newStatus }).where(eq(individualSubscriptionCharges.id, charge.id));
-    await tx.insert(individualSubscriptionCashMovements).values({ direction: "in", type: "payment", currencyCode: charge.currencyCode, amount: centsToMoney(amountCents), sourcePaymentId: paymentId, occurredAt: input.paymentDate, description: `إيداع سداد ${account.name}`, createdByUserId: userId });
-    await adjustIndividualSubscriptionCashBalance(tx, charge.currencyCode, amountCents);
-    await writeAudit(tx, userId, "create", "individual_subscription_payment", paymentId, { accountId: input.accountId, chargeId: input.chargeId, amount: centsToMoney(amountCents), currencyCode: charge.currencyCode, status: newStatus });
-    return { id: paymentId, chargeId: charge.id, status: newStatus, amount: centsToMoney(amountCents), currencyCode: charge.currencyCode };
+
+    // Fetch all active/open charges for this account
+    const allCharges = await tx
+      .select()
+      .from(individualSubscriptionCharges)
+      .where(
+        and(
+          eq(individualSubscriptionCharges.accountId, input.accountId),
+          ne(individualSubscriptionCharges.status, "cancelled"),
+          ne(individualSubscriptionCharges.status, "paid"),
+        ),
+      )
+      .orderBy(asc(individualSubscriptionCharges.chargedAt), asc(individualSubscriptionCharges.id));
+
+    if (!allCharges.length) {
+      throw new Error("لا توجد مبالغ اشتراكات مستحقة على هذا المشترك");
+    }
+
+    let orderedCharges: typeof allCharges = [];
+    let primaryCurrency = allCharges[0].currencyCode;
+
+    if (input.chargeId && input.chargeId > 0) {
+      const selected = allCharges.find(c => c.id === input.chargeId);
+      if (!selected) {
+        const existing = await tx
+          .select()
+          .from(individualSubscriptionCharges)
+          .where(and(eq(individualSubscriptionCharges.id, input.chargeId), eq(individualSubscriptionCharges.accountId, input.accountId)))
+          .limit(1);
+        if (!existing[0]) throw new Error("مبلغ الاشتراك المحدد لا يتبع هذا الحساب");
+        if (existing[0].status === "cancelled") throw new Error("لا يمكن تسجيل قبض على مبلغ اشتراك ملغي");
+        if (existing[0].status === "paid") throw new Error("هذا الاشتراك مدفوع بالكامل بالفعل");
+        throw new Error("مبلغ الاشتراك المحدد غير متاح للقبض");
+      }
+      primaryCurrency = selected.currencyCode;
+      const otherCharges = allCharges.filter(c => c.id !== selected.id && c.currencyCode === primaryCurrency);
+      orderedCharges = [selected, ...otherCharges];
+    } else {
+      primaryCurrency = allCharges[0].currencyCode;
+      orderedCharges = allCharges.filter(c => c.currencyCode === primaryCurrency);
+    }
+
+    const chargeRemainingMap = new Map<number, bigint>();
+    let totalRemainingCents = 0n;
+    for (const c of orderedCharges) {
+      const remaining = moneyToCents(c.amount) - moneyToCents(c.paidAmount) - moneyToCents(c.discountAmount);
+      const safeRemaining = remaining > 0n ? remaining : 0n;
+      chargeRemainingMap.set(c.id, safeRemaining);
+      totalRemainingCents += safeRemaining;
+    }
+
+    if (totalRemainingCents <= 0n) {
+      throw new Error("لا توجد مبالغ متبقية مستحقة للقبض على هذا المشترك");
+    }
+
+    if (amountCents > totalRemainingCents) {
+      throw new Error(
+        `مبلغ القبض (${centsToMoney(amountCents)} ${primaryCurrency}) أكبر من إجمالي المتبقي على المشترك (${centsToMoney(totalRemainingCents)} ${primaryCurrency})`,
+      );
+    }
+
+    await lockIndividualSubscriptionCashCurrencies(tx, [primaryCurrency]);
+
+    let remainingToPay = amountCents;
+    let firstPaymentId = 0;
+    let lastStatus: IndividualSubscriptionChargeStatus = "partial";
+    const firstChargeId = orderedCharges[0].id;
+
+    for (const c of orderedCharges) {
+      if (remainingToPay <= 0n) break;
+      const chargeRemainingCents = chargeRemainingMap.get(c.id) ?? 0n;
+      if (chargeRemainingCents <= 0n) continue;
+
+      const allocationCents = remainingToPay < chargeRemainingCents ? remainingToPay : chargeRemainingCents;
+      remainingToPay -= allocationCents;
+
+      const paymentResult = await tx.insert(individualSubscriptionPayments).values({
+        accountId: input.accountId,
+        chargeId: c.id,
+        currencyCode: primaryCurrency,
+        amount: centsToMoney(allocationCents),
+        paymentDate: input.paymentDate,
+        notes: input.notes?.trim() || null,
+        createdByUserId: userId,
+      });
+      const paymentId = Number(paymentResult[0].insertId);
+      if (!firstPaymentId) firstPaymentId = paymentId;
+
+      const newPaidCents = moneyToCents(c.paidAmount) + allocationCents;
+      const newStatus = getIndividualChargeStatus(moneyToCents(c.amount), newPaidCents, moneyToCents(c.discountAmount));
+      lastStatus = newStatus;
+
+      await tx
+        .update(individualSubscriptionCharges)
+        .set({ paidAmount: centsToMoney(newPaidCents), status: newStatus })
+        .where(eq(individualSubscriptionCharges.id, c.id));
+
+      await tx.insert(individualSubscriptionCashMovements).values({
+        direction: "in",
+        type: "payment",
+        currencyCode: primaryCurrency,
+        amount: centsToMoney(allocationCents),
+        sourcePaymentId: paymentId,
+        occurredAt: input.paymentDate,
+        description: `إيداع سداد ${account.name}`,
+        createdByUserId: userId,
+      });
+
+      await writeAudit(tx, userId, "create", "individual_subscription_payment", paymentId, {
+        accountId: input.accountId,
+        chargeId: c.id,
+        amount: centsToMoney(allocationCents),
+        currencyCode: primaryCurrency,
+        status: newStatus,
+      });
+    }
+
+    await adjustIndividualSubscriptionCashBalance(tx, primaryCurrency, amountCents);
+
+    return {
+      id: firstPaymentId,
+      chargeId: firstChargeId,
+      status: lastStatus,
+      amount: centsToMoney(amountCents),
+      currencyCode: primaryCurrency,
+    };
   });
 }
 
