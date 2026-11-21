@@ -48,7 +48,7 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
   const [messageContext, setMessageContext] = useState<any>(null);
   const [chargeForm, setChargeForm] = useState({ subscriptionId: "", description: "اشتراك إنترنت", currencyCode: "YER" as "YER" | "SAR" | "USD", amount: "", notes: "" });
   const [chargeEditForm, setChargeEditForm] = useState({ id: 0, description: "", amount: "", chargedAt: "", notes: "" });
-  const [paymentForm, setPaymentForm] = useState({ chargeId: "auto", amount: "", notes: "" });
+  const [paymentForm, setPaymentForm] = useState({ chargeId: "auto", amount: "", paymentDate: new Date().toISOString().slice(0, 10), notes: "" });
   const [discountForm, setDiscountForm] = useState({ chargeId: "", amount: "", notes: "" });
   const [discountEditForm, setDiscountEditForm] = useState({ id: 0, amount: "", adjustmentDate: "", notes: "" });
   const [recentMessage, setRecentMessage] = useState<{ action: "charge_added" | "payment_received"; description: string; amount: string; currencyCode: "YER" | "SAR" | "USD"; dueAmount?: string } | null>(null);
@@ -121,7 +121,7 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
         currencyCode: result.currencyCode as "YER" | "SAR" | "USD",
         dueAmount,
       });
-      setPaymentForm({ chargeId: "auto", amount: "", notes: "" });
+      setPaymentForm({ chargeId: "auto", amount: "", paymentDate: new Date().toISOString().slice(0, 10), notes: "" });
     },
     onError: error => toast.error(error.message),
   });
@@ -183,7 +183,7 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
       accountId: account.id,
       chargeId: targetChargeId,
       amount: cleanAmount,
-      paymentDate: new Date(),
+      paymentDate: new Date(paymentForm.paymentDate || new Date()),
       notes: paymentForm.notes.trim() || undefined,
     });
   }
@@ -226,11 +226,22 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
     setChargeEditOpen(true);
   }
   function beginReceipt(charge?: Charge | null) {
+    const today = new Date().toISOString().slice(0, 10);
     if (charge) {
-      setPaymentForm({ chargeId: String(charge.id), amount: chargeRemaining(charge).toFixed(2), notes: "" });
+      setPaymentForm({
+        chargeId: String(charge.id),
+        amount: chargeRemaining(charge).toFixed(2),
+        paymentDate: today,
+        notes: "",
+      });
     } else {
       const totalRem = openCharges.reduce((acc, c) => acc + chargeRemaining(c), 0);
-      setPaymentForm({ chargeId: "auto", amount: totalRem > 0 ? totalRem.toFixed(2) : "", notes: "" });
+      setPaymentForm({
+        chargeId: "auto",
+        amount: totalRem > 0 ? totalRem.toFixed(2) : "",
+        paymentDate: today,
+        notes: "",
+      });
     }
     setPaymentOpen(true);
   }
@@ -321,104 +332,38 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
         <DialogHeader>
           <DialogTitle className="text-xl font-black text-[#083f4c]">سند قبض اشتراك فردي</DialogTitle>
           <DialogDescription>
-            يسجل قبض العميل ويودع المبلغ في صندوق اشتراكات الأفراد، ويخصم المبلغ من رصيده المتبقي.
+            أدخل المبلغ والتاريخ والملاحظات فقط ليتم قيد سند القبض على الحساب مباشرة.
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={submitPayment} className="space-y-4 py-2">
-          <div className="rounded-2xl border border-emerald-200 bg-emerald-50/80 p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-bold text-emerald-800">إجمالي المتبقي على المشترك:</span>
-              <span className="text-lg font-black text-emerald-900">
-                {totalRemaining.toLocaleString("ar-YE")} {currencyLabel[(outstandingByCurrency[0]?.currencyCode || "YER") as keyof typeof currencyLabel] ?? "ر.ي"}
-              </span>
-            </div>
-          </div>
-
-          <Field label="طريقة القبض / المبلغ المستحق">
-            <select
-              value={paymentForm.chargeId}
-              onChange={event => {
-                const val = event.target.value;
-                if (val === "auto" || !val) {
-                  setPaymentForm(current => ({
-                    ...current,
-                    chargeId: "auto",
-                    amount: totalRemaining > 0 ? totalRemaining.toFixed(2) : current.amount,
-                  }));
-                } else {
-                  const charge = openCharges.find(item => item.id === Number(val));
-                  setPaymentForm(current => ({
-                    ...current,
-                    chargeId: val,
-                    amount: charge ? chargeRemaining(charge).toFixed(2) : current.amount,
-                  }));
-                }
-              }}
-              className="h-11 w-full rounded-xl border border-input bg-background px-3 text-sm font-bold outline-none focus:ring-2 focus:ring-[#0a6372]"
-            >
-              <option value="auto">
-                توزيع تلقائي على المبالغ المستحقة (المتبقي: {totalRemaining.toLocaleString("ar-YE")})
-              </option>
-              {openCharges.map(charge => (
-                <option key={charge.id} value={charge.id}>
-                  {charge.description} — المتبقي {chargeRemaining(charge).toLocaleString("ar-YE")} {currencyLabel[charge.currencyCode as keyof typeof currencyLabel] ?? charge.currencyCode}
-                </option>
-              ))}
-            </select>
-          </Field>
-
-          <Field label="المبلغ المقبوض">
+          <Field label="المبلغ">
             <Input
               required
               autoFocus
               inputMode="decimal"
               value={paymentForm.amount}
               onChange={event => setPaymentForm(current => ({ ...current, amount: event.target.value }))}
-              placeholder="مثال: 30000 أو 20000"
+              placeholder="مثال: 20000"
               className="h-11 text-base font-extrabold text-[#083f4c]"
             />
-            <p className="mt-1 text-xs text-slate-500">
-              💡 يمكنك إدخال أي دفعة جزئية (مثلاً 30,000 أو 20,000) وسيتم خصمها ويبقى الباقي مستحقاً على العميل.
-            </p>
-
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {totalRemaining > 0 ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 text-xs font-bold border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
-                  onClick={() => setPaymentForm(current => ({ ...current, amount: totalRemaining.toFixed(2) }))}
-                >
-                  كامل المبلغ ({totalRemaining.toLocaleString("ar-YE")})
-                </Button>
-              ) : null}
-              {[30000, 20000, 15000, 10000, 5000].map(quickAmt => {
-                if (totalRemaining >= quickAmt) {
-                  return (
-                    <Button
-                      key={quickAmt}
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="h-7 text-xs font-bold border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
-                      onClick={() => setPaymentForm(current => ({ ...current, amount: String(quickAmt) }))}
-                    >
-                      {quickAmt.toLocaleString("ar-YE")}
-                    </Button>
-                  );
-                }
-                return null;
-              })}
-            </div>
           </Field>
 
-          <Field label="ملاحظات (اختياري)">
+          <Field label="التاريخ">
+            <Input
+              required
+              type="date"
+              value={paymentForm.paymentDate}
+              onChange={event => setPaymentForm(current => ({ ...current, paymentDate: event.target.value }))}
+              className="h-11 font-medium text-slate-800"
+            />
+          </Field>
+
+          <Field label="الملاحظات (اختياري)">
             <Textarea
               value={paymentForm.notes}
               onChange={event => setPaymentForm(current => ({ ...current, notes: event.target.value }))}
-              placeholder="اكتب ملاحظة على سند القبض هنا..."
-              rows={2}
+              placeholder="اكتب ملاحظة أو بيان العملية هنا..."
+              rows={3}
               className="text-sm font-medium"
             />
           </Field>
