@@ -2,8 +2,8 @@ name: Keep Alive Render Service
 
 on:
   schedule:
-    # Run every 10 minutes to prevent Render free tier from sleeping
-    - cron: '*/10 * * * *'
+    # External safety-net ping to wake the Render service if it ever restarts
+    - cron: '*/14 * * * *'
   workflow_dispatch:
 
 jobs:
@@ -12,4 +12,4 @@ jobs:
     steps:
       - name: Ping Service Health Endpoint
         run: |
-          curl -s -f -m 30 https://shamel-wifi.onrender.com/api/health || true
+          curl -sS -f --max-time 90 --retry 2 --retry-delay 5 https://shamel-wifi.onrender.com/api/health

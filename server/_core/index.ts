@@ -10,6 +10,7 @@ import { createContext } from "./context";
 import { scheduledDailyBackupHandler } from "../dailyBackup";
 import { APP_LOCK_COOKIE_NAME, APP_LOCK_MAX_AGE_MS, canAttemptAppLock, clearFailedAppLockAttempts, createAppLockSessionToken, isAppLockRequestUnlocked, recordFailedAppLockAttempt, verifyAppLockPassword } from "../appLock";
 import { getSessionCookieOptions } from "./cookies";
+import { startKeepAlive } from "./keepAlive";
 import { serveStatic, setupVite } from "./vite";
 
 function isPortAvailable(port: number): Promise<boolean> {
@@ -44,7 +45,12 @@ async function startServer() {
     const options = getSessionCookieOptions(req);
     return { ...options, sameSite: options.secure ? "none" as const : "lax" as const };
   };
+  app.head("/api/health", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(200).end();
+  });
   app.get("/api/health", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
     res.status(200).send("OK");
   });
   app.get("/api/app-lock/status", async (req, res) => {
@@ -100,6 +106,7 @@ async function startServer() {
 
   server.listen(port, () => {
     console.log(`Server running on http://localhost:${port}/`);
+    startKeepAlive();
   });
 }
 
