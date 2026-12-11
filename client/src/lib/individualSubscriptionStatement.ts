@@ -179,7 +179,7 @@ export function buildStatementLedger(data: {
       typeLabel: "سند قبض",
       badgeClass: "badge-payment",
       reference: `#R-${payment.id}`,
-      description: payment.chargeId ? `سند قبض مسدد (مرتبط بعملية #${payment.chargeId})` : "سند قبض (رصيد إضافي / دفعة مقدمة في الحساب)",
+      description: payment.chargeId ? "سند قبض مسدد" : "سند قبض (رصيد إضافي / دفعة مقدمة في الحساب)",
       debit: 0,
       credit: Number(payment.amount || 0),
       discount: 0,

@@ -207,19 +207,17 @@ describe("حسابات اشتراكات الأفراد المستقلة", () => 
     expect(res.amount).toBe("30000.00");
 
     const payments = state.inserts.filter(row => row.table === individualSubscriptionPayments);
-    expect(payments.length).toBe(2);
-    // First charge gets 25,000 (fully paid)
-    expect(payments[0].values).toMatchObject({ chargeId: 101, amount: "25000.00" });
-    // Second charge gets remaining 5,000 (partial)
-    expect(payments[1].values).toMatchObject({ chargeId: 102, amount: "5000.00" });
+    // Stored as ONE single unified receipt voucher of 30,000.00 (not split!)
+    expect(payments.length).toBe(1);
+    expect(payments[0].values).toMatchObject({ chargeId: 101, amount: "30000.00" });
 
-    // Updates on charges
+    // Updates on charges: first charge gets 25,000 (paid), second charge gets 5,000 (partial)
     const updates = state.updates.filter(row => row.table === individualSubscriptionCharges);
     expect(updates[0].values).toMatchObject({ paidAmount: "25000.00", status: "paid" });
     expect(updates[1].values).toMatchObject({ paidAmount: "5000.00", status: "partial" });
   });
 
-  it("يقبل مبلغاً زائداً (مثلاً 80,000 بينما عليه 72,000) فيسدد الـ 72,000 ويحفظ الـ 8,000 كرصيد له في الحساب", async () => {
+  it("يقبل مبلغاً زائداً (مثلاً 82,000 بينما عليه 72,000) فيحفظه كسند قبض واحد بمبلغ 82,000 ويسدد الـ 72,000 ويبقى له 10,000 رصيد", async () => {
     state.charge = {
       id: 601,
       accountId: 88,
@@ -227,7 +225,7 @@ describe("حسابات اشتراكات الأفراد المستقلة", () => 
       amount: "72000.00",
       paidAmount: "0.00",
       discountAmount: "0.00",
-      description: "اشتراك متراكم",
+      description: "اشتراك همام",
       chargedAt: new Date("2026-09-01T09:00:00Z"),
       notes: null,
       status: "unpaid",
@@ -235,25 +233,24 @@ describe("حسابات اشتراكات الأفراد المستقلة", () => 
 
     const res = await recordIndividualSubscriptionPayment(7, {
       accountId: 88,
-      amount: "80000",
+      amount: "82000",
       paymentDate: new Date("2026-09-05T10:00:00Z"),
     });
 
-    expect(res.amount).toBe("80000.00");
-    expect(res.creditAdded).toBe("8000.00");
+    expect(res.amount).toBe("82000.00");
+    expect(res.creditAdded).toBe("10000.00");
 
+    // Stored as ONE single receipt of 82,000.00 (not split into 72,000 + 10,000!)
     const payments = state.inserts.filter(row => row.table === individualSubscriptionPayments);
-    expect(payments.length).toBe(2);
-    expect(payments[0].values).toMatchObject({ chargeId: 601, amount: "72000.00", currencyCode: "YER" });
-    expect(payments[1].values).toMatchObject({ chargeId: null, amount: "8000.00", currencyCode: "YER" });
+    expect(payments.length).toBe(1);
+    expect(payments[0].values).toMatchObject({ chargeId: 601, amount: "82000.00", currencyCode: "YER" });
 
     const chargeUpdate = state.updates.find(row => row.table === individualSubscriptionCharges);
     expect(chargeUpdate?.values).toMatchObject({ paidAmount: "72000.00", status: "paid" });
 
     const cashMovementsRows = state.inserts.filter(row => row.table === individualSubscriptionCashMovements);
-    expect(cashMovementsRows.length).toBe(2);
-    expect(cashMovementsRows[0].values).toMatchObject({ direction: "in", amount: "72000.00" });
-    expect(cashMovementsRows[1].values).toMatchObject({ direction: "in", amount: "8000.00" });
+    expect(cashMovementsRows.length).toBe(1);
+    expect(cashMovementsRows[0].values).toMatchObject({ direction: "in", amount: "82000.00" });
   });
 
   it("يقبل إيداع دفعة مقدمة في الحساب حتى عند عدم وجود مبالغ مستحقة بعد", async () => {

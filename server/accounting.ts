@@ -1033,11 +1033,23 @@ export async function recordIndividualSubscriptionPayment(
 
     await lockIndividualSubscriptionCashCurrencies(tx, [primaryCurrency]);
 
-    let remainingToPay = amountCents;
-    let firstPaymentId = 0;
-    let lastStatus: IndividualSubscriptionChargeStatus = "paid";
     const firstChargeId: number | null = orderedCharges[0]?.id ?? null;
-    let allocatedToCharges = 0n;
+
+    // Record ONE single unified receipt voucher with the exact full amount deposited
+    const paymentResult = await tx.insert(individualSubscriptionPayments).values({
+      accountId: input.accountId,
+      chargeId: firstChargeId,
+      currencyCode: primaryCurrency,
+      amount: centsToMoney(amountCents),
+      paymentDate: input.paymentDate,
+      notes: input.notes?.trim() || null,
+      createdByUserId: userId,
+    });
+    const paymentId = Number(paymentResult[0].insertId);
+
+    // Apply the deposited amount across open charges (oldest first, or selected charge first)
+    let remainingToPay = amountCents;
+    let lastStatus: IndividualSubscriptionChargeStatus = "paid";
 
     for (const c of orderedCharges) {
       if (remainingToPay <= 0n) break;
@@ -1047,19 +1059,6 @@ export async function recordIndividualSubscriptionPayment(
 
       const allocationCents = remainingToPay < chargeRemainingCents ? remainingToPay : chargeRemainingCents;
       remainingToPay -= allocationCents;
-      allocatedToCharges += allocationCents;
-
-      const paymentResult = await tx.insert(individualSubscriptionPayments).values({
-        accountId: input.accountId,
-        chargeId: c.id,
-        currencyCode: primaryCurrency,
-        amount: centsToMoney(allocationCents),
-        paymentDate: input.paymentDate,
-        notes: input.notes?.trim() || null,
-        createdByUserId: userId,
-      });
-      const paymentId = Number(paymentResult[0].insertId);
-      if (!firstPaymentId) firstPaymentId = paymentId;
 
       const newPaidCents = moneyToCents(c.paidAmount) + allocationCents;
       const newStatus = getIndividualChargeStatus(moneyToCents(c.amount), newPaidCents, moneyToCents(c.discountAmount));
@@ -1069,71 +1068,34 @@ export async function recordIndividualSubscriptionPayment(
         .update(individualSubscriptionCharges)
         .set({ paidAmount: centsToMoney(newPaidCents), status: newStatus })
         .where(eq(individualSubscriptionCharges.id, c.id));
-
-      await tx.insert(individualSubscriptionCashMovements).values({
-        direction: "in",
-        type: "payment",
-        currencyCode: primaryCurrency,
-        amount: centsToMoney(allocationCents),
-        sourcePaymentId: paymentId,
-        occurredAt: input.paymentDate,
-        description: `إيداع سداد ${account.name}`,
-        createdByUserId: userId,
-      });
-
-      await writeAudit(tx, userId, "create", "individual_subscription_payment", paymentId, {
-        accountId: input.accountId,
-        chargeId: c.id,
-        amount: centsToMoney(allocationCents),
-        currencyCode: primaryCurrency,
-        status: newStatus,
-      });
     }
 
-    // Any remaining amount (overpayment or advance deposit) is stored as credit balance in the account
     const creditAddedCents = remainingToPay;
-    if (creditAddedCents > 0n) {
-      const userNote = input.notes?.trim();
-      const creditNote = allocatedToCharges > 0n
-        ? (userNote ? `${userNote} (رصيد زائد في الحساب)` : "رصيد زائد في الحساب")
-        : (userNote || "دفعة مقدمة في الحساب");
 
-      const creditPaymentResult = await tx.insert(individualSubscriptionPayments).values({
-        accountId: input.accountId,
-        chargeId: null,
-        currencyCode: primaryCurrency,
-        amount: centsToMoney(creditAddedCents),
-        paymentDate: input.paymentDate,
-        notes: creditNote,
-        createdByUserId: userId,
-      });
-      const creditPaymentId = Number(creditPaymentResult[0].insertId);
-      if (!firstPaymentId) firstPaymentId = creditPaymentId;
-
-      await tx.insert(individualSubscriptionCashMovements).values({
-        direction: "in",
-        type: "payment",
-        currencyCode: primaryCurrency,
-        amount: centsToMoney(creditAddedCents),
-        sourcePaymentId: creditPaymentId,
-        occurredAt: input.paymentDate,
-        description: allocatedToCharges > 0n ? `إيداع رصيد زائد ${account.name}` : `إيداع دفعة مقدمة ${account.name}`,
-        createdByUserId: userId,
-      });
-
-      await writeAudit(tx, userId, "create", "individual_subscription_payment", creditPaymentId, {
-        accountId: input.accountId,
-        chargeId: null,
-        amount: centsToMoney(creditAddedCents),
-        currencyCode: primaryCurrency,
-        creditDeposit: true,
-      });
-    }
+    await tx.insert(individualSubscriptionCashMovements).values({
+      direction: "in",
+      type: "payment",
+      currencyCode: primaryCurrency,
+      amount: centsToMoney(amountCents),
+      sourcePaymentId: paymentId,
+      occurredAt: input.paymentDate,
+      description: `إيداع سداد ${account.name}`,
+      createdByUserId: userId,
+    });
 
     await adjustIndividualSubscriptionCashBalance(tx, primaryCurrency, amountCents);
 
+    await writeAudit(tx, userId, "create", "individual_subscription_payment", paymentId, {
+      accountId: input.accountId,
+      chargeId: firstChargeId,
+      amount: centsToMoney(amountCents),
+      creditAdded: centsToMoney(creditAddedCents),
+      currencyCode: primaryCurrency,
+      status: lastStatus,
+    });
+
     return {
-      id: firstPaymentId,
+      id: paymentId,
       chargeId: firstChargeId,
       status: lastStatus,
       amount: centsToMoney(amountCents),
