@@ -72,8 +72,14 @@ export function serveStatic(app: Express) {
     res.redirect(302, "/api/app/");
   });
   app.use("/api/app", express.static(distPath, { index: false, setHeaders: setStaticHeaders }));
-  app.get("/api/app", (_req, res) => {
-    res.redirect(308, "/api/app/");
+  app.get("/api/app", (req, res, next) => {
+    const pathname = req.originalUrl.split("?")[0];
+    if (pathname === "/api/app") {
+      const qs = req.originalUrl.includes("?") ? req.originalUrl.slice(req.originalUrl.indexOf("?")) : "";
+      res.redirect(302, `/api/app/${qs}`);
+      return;
+    }
+    next();
   });
   app.get(["/api/app/", "/api/app/*"], (_req, res) => {
     res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
