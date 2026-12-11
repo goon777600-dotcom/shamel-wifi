@@ -60,21 +60,29 @@ export function serveStatic(app: Express) {
     );
   }
 
+  const setStaticHeaders = (res: express.Response, filePath: string) => {
+    if (filePath.endsWith(".html") || filePath.endsWith("sw.js") || filePath.endsWith("manifest.webmanifest")) {
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
+    }
+  };
+
   app.get("/", (_req, res) => {
     res.redirect(302, "/api/app/");
   });
-  app.use("/api/app", express.static(distPath));
+  app.use("/api/app", express.static(distPath, { index: false, setHeaders: setStaticHeaders }));
   app.get("/api/app", (_req, res) => {
     res.redirect(308, "/api/app/");
   });
-  app.get("/api/app/*", (_req, res) => {
+  app.get(["/api/app/", "/api/app/*"], (_req, res) => {
     res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Expires", "0");
     res.sendFile(path.resolve(distPath, "index.html"));
   });
 
-  app.use(express.static(distPath));
+  app.use(express.static(distPath, { index: false, setHeaders: setStaticHeaders }));
 
   // fall through to index.html if the file doesn't exist
   app.use("*", (_req, res) => {
