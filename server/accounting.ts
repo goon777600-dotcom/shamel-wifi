@@ -319,6 +319,7 @@ async function getActiveMovementCategory(
 export async function ensureAccountingDefaults() {
   const db = await requireDb();
   await ensureIndividualPaymentsChargeIdNullable(db);
+  await consolidateLegacySplitIndividualPayments(db);
 
   for (const currency of DEFAULT_CURRENCIES) {
     await db.insert(currencies).values(currency).onDuplicateKeyUpdate({
@@ -591,6 +592,105 @@ async function rebuildIndividualSubscriptionCashBalances(db: any) {
 }
 
 let ensuredIndividualPaymentsChargeIdNullable = false;
+let consolidatedLegacySplitPayments = false;
+
+function normalizeSplitNote(note: string | null | undefined): string {
+  const trimmed = (note ?? "").trim();
+  if (trimmed === "رصيد زائد في الحساب") return "";
+  if (trimmed.endsWith(" (رصيد زائد في الحساب)")) {
+    return trimmed.slice(0, -" (رصيد زائد في الحساب)".length).trim();
+  }
+  return trimmed;
+}
+
+export function findLegacySplitPaymentGroups<
+  T extends {
+    id: number;
+    accountId: number;
+    currencyCode: string;
+    amount: string;
+    paymentDate: Date | string;
+    notes: string | null;
+    createdByUserId: number | null;
+    createdAt?: Date | string;
+  },
+>(payments: T[]): T[][] {
+  const sorted = [...payments]
+    .filter(p => p.createdAt != null)
+    .sort((a, b) => a.id - b.id);
+  const groups: T[][] = [];
+  for (const p of sorted) {
+    const pDateMs = new Date(p.paymentDate).getTime();
+    const pCreatedMs = new Date(p.createdAt!).getTime();
+    const pBaseNote = normalizeSplitNote(p.notes);
+    if (!Number.isFinite(pDateMs) || !Number.isFinite(pCreatedMs)) continue;
+
+    const match = groups.find(g => {
+      const first = g[0];
+      const last = g[g.length - 1];
+      return (
+        first.accountId === p.accountId &&
+        first.currencyCode === p.currencyCode &&
+        first.createdByUserId === p.createdByUserId &&
+        new Date(first.paymentDate).getTime() === pDateMs &&
+        normalizeSplitNote(first.notes) === pBaseNote &&
+        Math.abs(pCreatedMs - new Date(last.createdAt!).getTime()) <= 5000
+      );
+    });
+    if (match) {
+      match.push(p);
+    } else {
+      groups.push([p]);
+    }
+  }
+  return groups.filter(g => g.length > 1);
+}
+
+async function consolidateLegacySplitIndividualPayments(db: any) {
+  if (consolidatedLegacySplitPayments) return;
+  try {
+    const allPayments = await db.select().from(individualSubscriptionPayments);
+    if (!Array.isArray(allPayments) || allPayments.length < 2) {
+      consolidatedLegacySplitPayments = true;
+      return;
+    }
+    const groups = findLegacySplitPaymentGroups(allPayments);
+    if (!groups.length) {
+      consolidatedLegacySplitPayments = true;
+      return;
+    }
+    await db.transaction(async (tx: any) => {
+      for (const group of groups) {
+        const primary = group[0];
+        const duplicateIds = group.slice(1).map(p => p.id);
+        const totalCents = group.reduce<bigint>((sum, p) => sum + moneyToCents(p.amount), 0n);
+        const totalStr = centsToMoney(totalCents);
+        const cleanNote = normalizeSplitNote(primary.notes) || null;
+
+        await tx
+          .update(individualSubscriptionPayments)
+          .set({ amount: totalStr, notes: cleanNote })
+          .where(eq(individualSubscriptionPayments.id, primary.id));
+
+        await tx
+          .update(individualSubscriptionCashMovements)
+          .set({ amount: totalStr })
+          .where(eq(individualSubscriptionCashMovements.sourcePaymentId, primary.id));
+
+        await tx
+          .delete(individualSubscriptionCashMovements)
+          .where(inArray(individualSubscriptionCashMovements.sourcePaymentId, duplicateIds));
+
+        await tx
+          .delete(individualSubscriptionPayments)
+          .where(inArray(individualSubscriptionPayments.id, duplicateIds));
+      }
+    });
+    consolidatedLegacySplitPayments = true;
+  } catch (error) {
+    console.warn("[Accounting] consolidateLegacySplitIndividualPayments skipped:", error instanceof Error ? error.message : String(error));
+  }
+}
 
 async function ensureIndividualPaymentsChargeIdNullable(db: any) {
   if (ensuredIndividualPaymentsChargeIdNullable) return;
@@ -701,6 +801,7 @@ export async function listIndividualSubscriptionAccounts() {
 
 export async function getIndividualSubscriptionAccountDetail(accountId: number) {
   const db = await requireDb();
+  await consolidateLegacySplitIndividualPayments(db);
   const [account, serviceSubscriptions, charges, payments, adjustments] = await Promise.all([
     getIndividualSubscriptionAccount(db, accountId),
     db.select().from(individualSubscriptions).where(eq(individualSubscriptions.accountId, accountId)).orderBy(desc(individualSubscriptions.createdAt), desc(individualSubscriptions.id)),

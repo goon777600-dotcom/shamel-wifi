@@ -65,7 +65,7 @@ vi.mock("./db", () => {
   return { getDb: async () => db };
 });
 
-import { createIndividualSubscriptionAccount, createIndividualSubscriptionCharge, createIndividualSubscriptionDiscount, deleteIndividualSubscriptionPayment, recordIndividualSubscriptionPayment, updateIndividualSubscriptionCharge, updateIndividualSubscriptionPayment } from "./accounting";
+import { createIndividualSubscriptionAccount, createIndividualSubscriptionCharge, createIndividualSubscriptionDiscount, deleteIndividualSubscriptionPayment, findLegacySplitPaymentGroups, recordIndividualSubscriptionPayment, updateIndividualSubscriptionCharge, updateIndividualSubscriptionPayment } from "./accounting";
 
 describe("حسابات اشتراكات الأفراد المستقلة", () => {
   beforeEach(() => {
@@ -368,5 +368,24 @@ describe("حسابات اشتراكات الأفراد المستقلة", () => 
     expect(state.deletes.some(d => d.table === individualSubscriptionCashMovements)).toBe(true);
     expect(state.deletes.some(d => d.table === individualSubscriptionPayments)).toBe(true);
     expect(state.updates.some(u => u.table === individualSubscriptionCharges && u.values.paidAmount === "0.00" && u.values.status === "unpaid")).toBe(true);
+  });
+
+  it("يكتشف سندات القبض القديمة المقسمة تلقائياً لدمجها في عملية واحدة دون المساس بالسندات المنفصلة", () => {
+    const sameDate = new Date("2026-12-11T00:00:00Z");
+    const splitTime = new Date("2026-12-11T16:40:00.100Z");
+    const laterTime = new Date("2026-12-11T18:00:00.000Z");
+    const groups = findLegacySplitPaymentGroups([
+      { id: 210013, accountId: 88, currencyCode: "YER", amount: "16000.00", paymentDate: sameDate, notes: "مقابل 200 ريال سعودي", createdByUserId: 1, createdAt: splitTime },
+      { id: 210014, accountId: 88, currencyCode: "YER", amount: "8000.00", paymentDate: sameDate, notes: "مقابل 200 ريال سعودي", createdByUserId: 1, createdAt: new Date(splitTime.getTime() + 100) },
+      { id: 210015, accountId: 88, currencyCode: "YER", amount: "16000.00", paymentDate: sameDate, notes: "مقابل 200 ريال سعودي", createdByUserId: 1, createdAt: new Date(splitTime.getTime() + 200) },
+      { id: 210016, accountId: 88, currencyCode: "YER", amount: "16000.00", paymentDate: sameDate, notes: "مقابل 200 ريال سعودي", createdByUserId: 1, createdAt: new Date(splitTime.getTime() + 300) },
+      { id: 210017, accountId: 88, currencyCode: "YER", amount: "8000.00", paymentDate: sameDate, notes: "مقابل 200 ريال سعودي", createdByUserId: 1, createdAt: new Date(splitTime.getTime() + 400) },
+      { id: 210018, accountId: 88, currencyCode: "YER", amount: "8000.00", paymentDate: sameDate, notes: "مقابل 200 ريال سعودي", createdByUserId: 1, createdAt: new Date(splitTime.getTime() + 500) },
+      // Separate genuine receipt created hours later -> must NOT be merged!
+      { id: 210099, accountId: 88, currencyCode: "YER", amount: "10000.00", paymentDate: sameDate, notes: "مقابل 200 ريال سعودي", createdByUserId: 1, createdAt: laterTime },
+    ]);
+
+    expect(groups.length).toBe(1);
+    expect(groups[0].map(p => p.id)).toEqual([210013, 210014, 210015, 210016, 210017, 210018]);
   });
 });
