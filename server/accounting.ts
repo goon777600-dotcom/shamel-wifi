@@ -318,6 +318,7 @@ async function getActiveMovementCategory(
 
 export async function ensureAccountingDefaults() {
   const db = await requireDb();
+  await ensureIndividualPaymentsChargeIdNullable(db);
 
   for (const currency of DEFAULT_CURRENCIES) {
     await db.insert(currencies).values(currency).onDuplicateKeyUpdate({
@@ -589,6 +590,69 @@ async function rebuildIndividualSubscriptionCashBalances(db: any) {
   }
 }
 
+let ensuredIndividualPaymentsChargeIdNullable = false;
+
+async function ensureIndividualPaymentsChargeIdNullable(db: any) {
+  if (ensuredIndividualPaymentsChargeIdNullable) return;
+  try {
+    const result: any = await db.execute(sql`
+      SELECT IS_NULLABLE
+      FROM INFORMATION_SCHEMA.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'individual_subscription_payments'
+        AND COLUMN_NAME = 'chargeId'
+      LIMIT 1
+    `);
+    const rows = Array.isArray(result?.[0]) ? result[0] : Array.isArray(result) ? result : [];
+    const firstRow = rows[0] as { IS_NULLABLE?: string } | undefined;
+    if (firstRow?.IS_NULLABLE === "NO") {
+      await db.execute(sql`ALTER TABLE individual_subscription_payments MODIFY COLUMN chargeId INT NULL`);
+    }
+    ensuredIndividualPaymentsChargeIdNullable = true;
+  } catch (error) {
+    console.warn("[Accounting] ensureIndividualPaymentsChargeIdNullable skipped:", error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function computeAvailableIndividualCreditCents(db: any, accountId: number, currencyCode: string): Promise<bigint> {
+  const [accountCharges, accountPayments] = await Promise.all([
+    db.select().from(individualSubscriptionCharges).where(eq(individualSubscriptionCharges.accountId, accountId)),
+    db.select().from(individualSubscriptionPayments).where(eq(individualSubscriptionPayments.accountId, accountId)),
+  ]);
+  const totalPaidOnCharges = (accountCharges as Array<any>)
+    .filter(c => c.status !== "cancelled" && c.currencyCode === currencyCode)
+    .reduce<bigint>((sum, c) => sum + moneyToCents(c.paidAmount), 0n);
+  const totalPayments = (accountPayments as Array<any>)
+    .filter(p => p.currencyCode === currencyCode)
+    .reduce<bigint>((sum, p) => sum + moneyToCents(p.amount), 0n);
+  return totalPayments > totalPaidOnCharges ? totalPayments - totalPaidOnCharges : 0n;
+}
+
+function summarizeIndividualAccountBalances(
+  charges: Array<{ status: string; currencyCode: string; amount: string; discountAmount: string }>,
+  payments: Array<{ currencyCode: string; amount: string }>,
+) {
+  const netByCurrency = new Map<string, bigint>();
+  for (const charge of charges) {
+    if (charge.status === "cancelled") continue;
+    const netCharge = moneyToCents(charge.amount) - moneyToCents(charge.discountAmount);
+    netByCurrency.set(charge.currencyCode, (netByCurrency.get(charge.currencyCode) ?? 0n) + netCharge);
+  }
+  for (const payment of payments) {
+    netByCurrency.set(payment.currencyCode, (netByCurrency.get(payment.currencyCode) ?? 0n) - moneyToCents(payment.amount));
+  }
+  const outstandingByCurrency: Array<{ currencyCode: string; amount: string }> = [];
+  const creditByCurrency: Array<{ currencyCode: string; amount: string }> = [];
+  for (const [currencyCode, netCents] of netByCurrency.entries()) {
+    if (netCents > 0n) {
+      outstandingByCurrency.push({ currencyCode, amount: centsToMoney(netCents) });
+    } else if (netCents < 0n) {
+      creditByCurrency.push({ currencyCode, amount: centsToMoney(-netCents) });
+    }
+  }
+  return { outstandingByCurrency, creditByCurrency };
+}
+
 async function getIndividualSubscriptionAccount(db: any, accountId: number) {
   const rows = await db.select().from(individualSubscriptionAccounts).where(eq(individualSubscriptionAccounts.id, accountId)).limit(1);
   if (!rows[0]) throw new Error("حساب الاشتراك الفردي غير موجود");
@@ -597,10 +661,11 @@ async function getIndividualSubscriptionAccount(db: any, accountId: number) {
 
 export async function listIndividualSubscriptionAccounts() {
   const db = await requireDb();
-  const [accounts, subscriptionRows, chargeRows] = await Promise.all([
+  const [accounts, subscriptionRows, chargeRows, paymentRows] = await Promise.all([
     db.select().from(individualSubscriptionAccounts).orderBy(desc(individualSubscriptionAccounts.createdAt)),
     db.select().from(individualSubscriptions).orderBy(desc(individualSubscriptions.createdAt)),
     db.select().from(individualSubscriptionCharges).orderBy(desc(individualSubscriptionCharges.chargedAt)),
+    db.select().from(individualSubscriptionPayments).orderBy(desc(individualSubscriptionPayments.paymentDate)),
   ]);
   const subscriptionsByAccount = new Map<number, typeof subscriptionRows>();
   for (const subscription of subscriptionRows) {
@@ -608,18 +673,30 @@ export async function listIndividualSubscriptionAccounts() {
     current.push(subscription);
     subscriptionsByAccount.set(subscription.accountId, current);
   }
-  const outstandingByAccount = new Map<number, Map<string, bigint>>();
+  const chargesByAccount = new Map<number, typeof chargeRows>();
   for (const charge of chargeRows) {
-    if (charge.status === "cancelled") continue;
-    const perCurrency = outstandingByAccount.get(charge.accountId) ?? new Map<string, bigint>();
-    perCurrency.set(charge.currencyCode, (perCurrency.get(charge.currencyCode) ?? 0n) + moneyToCents(charge.amount) - moneyToCents(charge.paidAmount) - moneyToCents(charge.discountAmount));
-    outstandingByAccount.set(charge.accountId, perCurrency);
+    const current = chargesByAccount.get(charge.accountId) ?? [];
+    current.push(charge);
+    chargesByAccount.set(charge.accountId, current);
   }
-  return accounts.map(account => ({
-    ...account,
-    subscriptions: subscriptionsByAccount.get(account.id) ?? [],
-    outstandingByCurrency: [...(outstandingByAccount.get(account.id) ?? new Map<string, bigint>()).entries()].filter(([, amount]) => amount > 0n).map(([currencyCode, amount]) => ({ currencyCode, amount: centsToMoney(amount) })),
-  }));
+  const paymentsByAccount = new Map<number, typeof paymentRows>();
+  for (const payment of paymentRows) {
+    const current = paymentsByAccount.get(payment.accountId) ?? [];
+    current.push(payment);
+    paymentsByAccount.set(payment.accountId, current);
+  }
+  return accounts.map(account => {
+    const { outstandingByCurrency, creditByCurrency } = summarizeIndividualAccountBalances(
+      chargesByAccount.get(account.id) ?? [],
+      paymentsByAccount.get(account.id) ?? [],
+    );
+    return {
+      ...account,
+      subscriptions: subscriptionsByAccount.get(account.id) ?? [],
+      outstandingByCurrency,
+      creditByCurrency,
+    };
+  });
 }
 
 export async function getIndividualSubscriptionAccountDetail(accountId: number) {
@@ -631,18 +708,15 @@ export async function getIndividualSubscriptionAccountDetail(accountId: number) 
     db.select().from(individualSubscriptionPayments).where(eq(individualSubscriptionPayments.accountId, accountId)).orderBy(desc(individualSubscriptionPayments.paymentDate)),
     db.select().from(individualSubscriptionAdjustments).where(eq(individualSubscriptionAdjustments.accountId, accountId)).orderBy(desc(individualSubscriptionAdjustments.adjustmentDate)),
   ]);
-  const outstandingByCurrency = new Map<string, bigint>();
-  for (const charge of charges) {
-    if (charge.status === "cancelled") continue;
-    outstandingByCurrency.set(charge.currencyCode, (outstandingByCurrency.get(charge.currencyCode) ?? 0n) + moneyToCents(charge.amount) - moneyToCents(charge.paidAmount) - moneyToCents(charge.discountAmount));
-  }
+  const { outstandingByCurrency, creditByCurrency } = summarizeIndividualAccountBalances(charges, payments);
   return {
     account,
     subscriptions: serviceSubscriptions,
     charges,
     payments,
     adjustments,
-    outstandingByCurrency: [...outstandingByCurrency.entries()].map(([currencyCode, amount]) => ({ currencyCode, amount: centsToMoney(amount) })),
+    outstandingByCurrency,
+    creditByCurrency,
   };
 }
 
@@ -777,10 +851,16 @@ export async function updateIndividualSubscriptionCharge(
     const paidCents = moneyToCents(charge.paidAmount);
     const discountCents = moneyToCents(charge.discountAmount);
     if (amountCents < paidCents + discountCents) throw new Error("لا يمكن جعل المبلغ أقل من المقبوض والخصم المسجلين");
-    const status = getIndividualChargeStatus(amountCents, paidCents, discountCents);
-    await tx.update(individualSubscriptionCharges).set({ description, amount: centsToMoney(amountCents), chargedAt: input.chargedAt, notes: input.notes?.trim() || null, status }).where(eq(individualSubscriptionCharges.id, charge.id));
-    await writeAudit(tx, userId, "update", "individual_subscription_charge", charge.id, { accountId: input.accountId, oldAmount: charge.amount, amount: centsToMoney(amountCents), paidAmount: charge.paidAmount, discountAmount: charge.discountAmount, description });
-    return { id: charge.id, amount: centsToMoney(amountCents), status };
+    const availableCreditCents = await computeAvailableIndividualCreditCents(tx, input.accountId, charge.currencyCode);
+    const remainingNeededCents = amountCents - paidCents - discountCents;
+    const creditAppliedCents = availableCreditCents > 0n && remainingNeededCents > 0n
+      ? (availableCreditCents < remainingNeededCents ? availableCreditCents : remainingNeededCents)
+      : 0n;
+    const newPaidCents = paidCents + creditAppliedCents;
+    const status = getIndividualChargeStatus(amountCents, newPaidCents, discountCents);
+    await tx.update(individualSubscriptionCharges).set({ description, amount: centsToMoney(amountCents), paidAmount: centsToMoney(newPaidCents), chargedAt: input.chargedAt, notes: input.notes?.trim() || null, status }).where(eq(individualSubscriptionCharges.id, charge.id));
+    await writeAudit(tx, userId, "update", "individual_subscription_charge", charge.id, { accountId: input.accountId, oldAmount: charge.amount, amount: centsToMoney(amountCents), paidAmount: centsToMoney(newPaidCents), creditApplied: centsToMoney(creditAppliedCents), discountAmount: charge.discountAmount, description });
+    return { id: charge.id, amount: centsToMoney(amountCents), paidAmount: centsToMoney(newPaidCents), creditApplied: centsToMoney(creditAppliedCents), status };
   });
 }
 
@@ -855,14 +935,20 @@ export async function createIndividualSubscriptionCharge(
       const subscriptionsForAccount = await tx.select({ id: individualSubscriptions.id }).from(individualSubscriptions).where(and(eq(individualSubscriptions.id, input.subscriptionId), eq(individualSubscriptions.accountId, input.accountId))).limit(1);
       if (!subscriptionsForAccount[0]) throw new Error("سجل الاشتراك المحدد لا يتبع هذا الحساب");
     }
-    const status = getIndividualChargeStatus(amountCents, initialPaidCents, 0n);
+    const availableCreditCents = await computeAvailableIndividualCreditCents(tx, input.accountId, input.currencyCode);
+    const neededAfterInitialCents = amountCents - initialPaidCents;
+    const creditAppliedCents = availableCreditCents > 0n && neededAfterInitialCents > 0n
+      ? (availableCreditCents < neededAfterInitialCents ? availableCreditCents : neededAfterInitialCents)
+      : 0n;
+    const totalPaidOnChargeCents = initialPaidCents + creditAppliedCents;
+    const status = getIndividualChargeStatus(amountCents, totalPaidOnChargeCents, 0n);
     const result = await tx.insert(individualSubscriptionCharges).values({
       accountId: input.accountId,
       subscriptionId: input.subscriptionId ?? null,
       description,
       currencyCode: input.currencyCode,
       amount: centsToMoney(amountCents),
-      paidAmount: centsToMoney(initialPaidCents),
+      paidAmount: centsToMoney(totalPaidOnChargeCents),
       status,
       chargedAt: input.chargedAt,
       notes: input.notes?.trim() || null,
@@ -878,23 +964,25 @@ export async function createIndividualSubscriptionCharge(
       await adjustIndividualSubscriptionCashBalance(tx, input.currencyCode, initialPaidCents);
       await writeAudit(tx, userId, "create", "individual_subscription_payment", paymentId, { accountId: input.accountId, chargeId: id, amount: centsToMoney(initialPaidCents), currencyCode: input.currencyCode, source: "charge_creation" });
     }
-    await writeAudit(tx, userId, "create", "individual_subscription_charge", id, { accountId: input.accountId, subscriptionId: input.subscriptionId ?? null, amount: centsToMoney(amountCents), paidAmount: centsToMoney(initialPaidCents), currencyCode: input.currencyCode, status });
-    return { id, paymentId, status, amount: centsToMoney(amountCents), paidAmount: centsToMoney(initialPaidCents), currencyCode: input.currencyCode };
+    await writeAudit(tx, userId, "create", "individual_subscription_charge", id, { accountId: input.accountId, subscriptionId: input.subscriptionId ?? null, amount: centsToMoney(amountCents), paidAmount: centsToMoney(totalPaidOnChargeCents), creditApplied: centsToMoney(creditAppliedCents), currencyCode: input.currencyCode, status });
+    return { id, paymentId, status, amount: centsToMoney(amountCents), paidAmount: centsToMoney(totalPaidOnChargeCents), creditApplied: centsToMoney(creditAppliedCents), currencyCode: input.currencyCode };
   });
 }
 
 export async function recordIndividualSubscriptionPayment(
   userId: number,
-  input: { accountId: number; chargeId?: number | null; amount: string; paymentDate: Date; notes?: string },
+  input: { accountId: number; chargeId?: number | null; currencyCode?: CurrencyCode; amount: string; paymentDate: Date; notes?: string },
 ) {
   const amountCents = moneyToCents(input.amount);
   if (amountCents <= 0n) throw new Error("أدخل مبلغ قبض أكبر من صفر");
   const db = await requireDb();
+  await ensureIndividualPaymentsChargeIdNullable(db);
   return db.transaction(async tx => {
     const account = await getIndividualSubscriptionAccount(tx, input.accountId);
+    if (account.status === "closed") throw new Error("لا يمكن تسجيل سند قبض على حساب اشتراك مغلق");
 
-    // Fetch all active/open charges for this account
-    const allCharges = await tx
+    // Fetch all open charges for this account (oldest first)
+    const allOpenCharges = await tx
       .select()
       .from(individualSubscriptionCharges)
       .where(
@@ -906,16 +994,16 @@ export async function recordIndividualSubscriptionPayment(
       )
       .orderBy(asc(individualSubscriptionCharges.chargedAt), asc(individualSubscriptionCharges.id));
 
-    if (!allCharges.length) {
-      throw new Error("لا توجد مبالغ اشتراكات مستحقة على هذا المشترك");
-    }
-
-    let orderedCharges: typeof allCharges = [];
-    let primaryCurrency = allCharges[0].currencyCode;
+    let orderedCharges: typeof allOpenCharges = [];
+    let primaryCurrency: string = input.currencyCode || "YER";
 
     if (input.chargeId && input.chargeId > 0) {
-      const selected = allCharges.find(c => c.id === input.chargeId);
-      if (!selected) {
+      const selected = allOpenCharges.find(c => c.id === input.chargeId);
+      if (selected) {
+        primaryCurrency = selected.currencyCode;
+        const otherCharges = allOpenCharges.filter(c => c.id !== selected.id && c.currencyCode === primaryCurrency);
+        orderedCharges = [selected, ...otherCharges];
+      } else {
         const existing = await tx
           .select()
           .from(individualSubscriptionCharges)
@@ -923,50 +1011,43 @@ export async function recordIndividualSubscriptionPayment(
           .limit(1);
         if (!existing[0]) throw new Error("مبلغ الاشتراك المحدد لا يتبع هذا الحساب");
         if (existing[0].status === "cancelled") throw new Error("لا يمكن تسجيل قبض على مبلغ اشتراك ملغي");
-        if (existing[0].status === "paid") throw new Error("هذا الاشتراك مدفوع بالكامل بالفعل");
-        throw new Error("مبلغ الاشتراك المحدد غير متاح للقبض");
+        primaryCurrency = existing[0].currencyCode;
+        orderedCharges = allOpenCharges.filter(c => c.currencyCode === primaryCurrency);
       }
-      primaryCurrency = selected.currencyCode;
-      const otherCharges = allCharges.filter(c => c.id !== selected.id && c.currencyCode === primaryCurrency);
-      orderedCharges = [selected, ...otherCharges];
+    } else if (allOpenCharges.length > 0) {
+      primaryCurrency = input.currencyCode ?? allOpenCharges[0].currencyCode;
+      orderedCharges = allOpenCharges.filter(c => c.currencyCode === primaryCurrency);
     } else {
-      primaryCurrency = allCharges[0].currencyCode;
-      orderedCharges = allCharges.filter(c => c.currencyCode === primaryCurrency);
-    }
-
-    const chargeRemainingMap = new Map<number, bigint>();
-    let totalRemainingCents = 0n;
-    for (const c of orderedCharges) {
-      const remaining = moneyToCents(c.amount) - moneyToCents(c.paidAmount) - moneyToCents(c.discountAmount);
-      const safeRemaining = remaining > 0n ? remaining : 0n;
-      chargeRemainingMap.set(c.id, safeRemaining);
-      totalRemainingCents += safeRemaining;
-    }
-
-    if (totalRemainingCents <= 0n) {
-      throw new Error("لا توجد مبالغ متبقية مستحقة للقبض على هذا المشترك");
-    }
-
-    if (amountCents > totalRemainingCents) {
-      throw new Error(
-        `مبلغ القبض (${centsToMoney(amountCents)} ${primaryCurrency}) أكبر من إجمالي المتبقي على المشترك (${centsToMoney(totalRemainingCents)} ${primaryCurrency})`,
-      );
+      // No open charges: infer currency from latest account charge or default to YER
+      if (!input.currencyCode) {
+        const latestCharge = await tx
+          .select({ currencyCode: individualSubscriptionCharges.currencyCode })
+          .from(individualSubscriptionCharges)
+          .where(and(eq(individualSubscriptionCharges.accountId, input.accountId), ne(individualSubscriptionCharges.status, "cancelled")))
+          .orderBy(desc(individualSubscriptionCharges.chargedAt), desc(individualSubscriptionCharges.id))
+          .limit(1);
+        primaryCurrency = latestCharge[0]?.currencyCode || "YER";
+      }
+      orderedCharges = [];
     }
 
     await lockIndividualSubscriptionCashCurrencies(tx, [primaryCurrency]);
 
     let remainingToPay = amountCents;
     let firstPaymentId = 0;
-    let lastStatus: IndividualSubscriptionChargeStatus = "partial";
-    const firstChargeId = orderedCharges[0].id;
+    let lastStatus: IndividualSubscriptionChargeStatus = "paid";
+    const firstChargeId: number | null = orderedCharges[0]?.id ?? null;
+    let allocatedToCharges = 0n;
 
     for (const c of orderedCharges) {
       if (remainingToPay <= 0n) break;
-      const chargeRemainingCents = chargeRemainingMap.get(c.id) ?? 0n;
+      const rawRemaining = moneyToCents(c.amount) - moneyToCents(c.paidAmount) - moneyToCents(c.discountAmount);
+      const chargeRemainingCents = rawRemaining > 0n ? rawRemaining : 0n;
       if (chargeRemainingCents <= 0n) continue;
 
       const allocationCents = remainingToPay < chargeRemainingCents ? remainingToPay : chargeRemainingCents;
       remainingToPay -= allocationCents;
+      allocatedToCharges += allocationCents;
 
       const paymentResult = await tx.insert(individualSubscriptionPayments).values({
         accountId: input.accountId,
@@ -1009,6 +1090,46 @@ export async function recordIndividualSubscriptionPayment(
       });
     }
 
+    // Any remaining amount (overpayment or advance deposit) is stored as credit balance in the account
+    const creditAddedCents = remainingToPay;
+    if (creditAddedCents > 0n) {
+      const userNote = input.notes?.trim();
+      const creditNote = allocatedToCharges > 0n
+        ? (userNote ? `${userNote} (رصيد زائد في الحساب)` : "رصيد زائد في الحساب")
+        : (userNote || "دفعة مقدمة في الحساب");
+
+      const creditPaymentResult = await tx.insert(individualSubscriptionPayments).values({
+        accountId: input.accountId,
+        chargeId: null,
+        currencyCode: primaryCurrency,
+        amount: centsToMoney(creditAddedCents),
+        paymentDate: input.paymentDate,
+        notes: creditNote,
+        createdByUserId: userId,
+      });
+      const creditPaymentId = Number(creditPaymentResult[0].insertId);
+      if (!firstPaymentId) firstPaymentId = creditPaymentId;
+
+      await tx.insert(individualSubscriptionCashMovements).values({
+        direction: "in",
+        type: "payment",
+        currencyCode: primaryCurrency,
+        amount: centsToMoney(creditAddedCents),
+        sourcePaymentId: creditPaymentId,
+        occurredAt: input.paymentDate,
+        description: allocatedToCharges > 0n ? `إيداع رصيد زائد ${account.name}` : `إيداع دفعة مقدمة ${account.name}`,
+        createdByUserId: userId,
+      });
+
+      await writeAudit(tx, userId, "create", "individual_subscription_payment", creditPaymentId, {
+        accountId: input.accountId,
+        chargeId: null,
+        amount: centsToMoney(creditAddedCents),
+        currencyCode: primaryCurrency,
+        creditDeposit: true,
+      });
+    }
+
     await adjustIndividualSubscriptionCashBalance(tx, primaryCurrency, amountCents);
 
     return {
@@ -1016,6 +1137,7 @@ export async function recordIndividualSubscriptionPayment(
       chargeId: firstChargeId,
       status: lastStatus,
       amount: centsToMoney(amountCents),
+      creditAdded: centsToMoney(creditAddedCents),
       currencyCode: primaryCurrency,
     };
   });
@@ -2037,7 +2159,7 @@ export function assertBackupDataIntegrity(data: BackupData, validUserIds?: Set<n
   assertBackupReferences(individualAdjustmentRows, "accountId", individualSubscriptionAccountIds, "خصومات اشتراكات الأفراد");
   assertBackupReferences(individualAdjustmentRows, "chargeId", individualChargeIds, "خصومات اشتراكات الأفراد");
   assertBackupReferences(individualPaymentRows, "accountId", individualSubscriptionAccountIds, "مدفوعات اشتراكات الأفراد");
-  assertBackupReferences(individualPaymentRows, "chargeId", individualChargeIds, "مدفوعات اشتراكات الأفراد");
+  assertOptionalBackupReferences(individualPaymentRows, "chargeId", individualChargeIds, "مدفوعات اشتراكات الأفراد");
   assertOptionalBackupReferences(individualCashMovementRows, "sourcePaymentId", individualPaymentIds, "حركة صندوق اشتراكات الأفراد");
   assertBackupReferences(invoiceRows, "contactId", contactIds, "الفواتير");
   assertOptionalBackupReferences(invoiceRows, "movementCategoryId", movementCategoryIds, "الفواتير");

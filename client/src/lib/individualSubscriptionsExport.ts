@@ -10,6 +10,7 @@ export type IndividualSubscriptionExportAccount = {
   createdAt: Date | string;
   updatedAt: Date | string;
   outstandingByCurrency?: Array<{ currencyCode: string; amount: string }>;
+  creditByCurrency?: Array<{ currencyCode: string; amount: string }>;
   subscriptions: Array<{
     id: number;
     name: string;

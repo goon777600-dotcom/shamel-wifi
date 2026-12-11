@@ -307,7 +307,7 @@ export const individualSubscriptionPayments = mysqlTable(
   {
     id: int("id").autoincrement().primaryKey(),
     accountId: int("accountId").notNull(),
-    chargeId: int("chargeId").notNull(),
+    chargeId: int("chargeId"),
     currencyCode: varchar("currencyCode", { length: 3 }).notNull(),
     amount: decimal("amount", { precision: 18, scale: 2 }).notNull(),
     paymentDate: timestamp("paymentDate").notNull(),

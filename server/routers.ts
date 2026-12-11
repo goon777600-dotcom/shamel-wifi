@@ -303,6 +303,7 @@ export const appRouter = router({
         z.object({
           accountId: z.number().int().positive(),
           chargeId: z.number().int().nonnegative().optional().nullable(),
+          currencyCode: currencyCodeSchema.optional(),
           amount: moneySchema,
           paymentDate: dateSchema,
           notes: z.string().trim().max(3000).optional(),

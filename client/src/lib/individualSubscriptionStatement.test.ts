@@ -113,4 +113,35 @@ describe("Individual Subscription Statement & Ledger", () => {
     const formatted = formatMoney(20000, "YER");
     expect(formatted).toContain("ر.ي");
   });
+
+  it("يعرض الرصيد الزائد للمشترك (له) بدقة في كشف الحساب عند السداد بأكثر من المطلوب", () => {
+    const charges: IndividualSubscriptionCharge[] = [
+      {
+        id: 10,
+        description: "اشتراك إنترنت",
+        currencyCode: "YER",
+        amount: "72000",
+        paidAmount: "72000",
+        discountAmount: "0",
+        status: "paid",
+        chargedAt: "2026-09-01T10:00:00Z",
+      },
+    ];
+    const payments: IndividualSubscriptionPayment[] = [
+      { id: 1, chargeId: 10, currencyCode: "YER", amount: "72000", paymentDate: "2026-09-05T10:00:00Z" },
+      { id: 2, chargeId: null, currencyCode: "YER", amount: "8000", paymentDate: "2026-09-05T10:00:00Z", notes: "رصيد زائد في الحساب" },
+    ];
+    const ledger = buildStatementLedger({ charges, payments });
+    expect(ledger.totalDebit).toBe(72000);
+    expect(ledger.totalCredit).toBe(80000);
+    expect(ledger.finalBalance).toBe(-8000);
+
+    const html = createIndividualSubscriptionStatementHtml({
+      account: mockAccount,
+      charges,
+      payments,
+    });
+    expect(html).toContain("رصيد له في الحساب");
+    expect(html).toContain("سند قبض (رصيد إضافي / دفعة مقدمة في الحساب)");
+  });
 });

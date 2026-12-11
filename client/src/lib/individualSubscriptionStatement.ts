@@ -29,7 +29,7 @@ export type IndividualSubscriptionCharge = {
 
 export type IndividualSubscriptionPayment = {
   id: number;
-  chargeId: number;
+  chargeId: number | null;
   currencyCode: string;
   amount: string;
   paymentDate: Date | string;
@@ -179,7 +179,7 @@ export function buildStatementLedger(data: {
       typeLabel: "سند قبض",
       badgeClass: "badge-payment",
       reference: `#R-${payment.id}`,
-      description: `سند قبض مسدد (مرتبط بعملية #${payment.chargeId})`,
+      description: payment.chargeId ? `سند قبض مسدد (مرتبط بعملية #${payment.chargeId})` : "سند قبض (رصيد إضافي / دفعة مقدمة في الحساب)",
       debit: 0,
       credit: Number(payment.amount || 0),
       discount: 0,
@@ -237,7 +237,7 @@ export function buildStatementLedger(data: {
       debit: item.debit,
       credit: item.credit,
       discount: item.discount,
-      runningBalance: Math.max(0, runningBalance),
+      runningBalance,
       currencyCode: item.currencyCode,
       notes: item.notes,
     };
@@ -248,7 +248,7 @@ export function buildStatementLedger(data: {
     totalDebit,
     totalCredit,
     totalDiscount,
-    finalBalance: Math.max(0, runningBalance),
+    finalBalance: runningBalance,
     primaryCurrency,
   };
 }
@@ -301,7 +301,7 @@ export function createIndividualSubscriptionStatementHtml(data: {
           ${m.discount > 0 ? escapeHtml(formatMoney(m.discount, m.currencyCode)) : "—"}
         </td>
         <td style="text-align: left; font-weight: 800; color: ${m.runningBalance > 0 ? "#9c711a" : "#08735d"}; background: #fafdfc;">
-          ${escapeHtml(formatMoney(m.runningBalance, m.currencyCode))}
+          ${m.runningBalance < 0 ? `له ${escapeHtml(formatMoney(Math.abs(m.runningBalance), m.currencyCode))}` : escapeHtml(formatMoney(m.runningBalance, m.currencyCode))}
         </td>
       </tr>
     `
@@ -585,8 +585,8 @@ export function createIndividualSubscriptionStatementHtml(data: {
         <div class="summary-num">${escapeHtml(formatMoney(ledger.totalDiscount, ledger.primaryCurrency))}</div>
       </div>
       <div class="summary-card card-balance">
-        <div class="summary-label">الرصيد المتبقي المستحق</div>
-        <div class="summary-num">${escapeHtml(formatMoney(ledger.finalBalance, ledger.primaryCurrency))}</div>
+        <div class="summary-label">${ledger.finalBalance < 0 ? "رصيد له في الحساب" : "الرصيد المتبقي المستحق"}</div>
+        <div class="summary-num" style="color: ${ledger.finalBalance < 0 ? "#08735d" : "inherit"};">${ledger.finalBalance < 0 ? `له ${escapeHtml(formatMoney(Math.abs(ledger.finalBalance), ledger.primaryCurrency))}` : escapeHtml(formatMoney(ledger.finalBalance, ledger.primaryCurrency))}</div>
       </div>
     </section>
 
@@ -613,7 +613,7 @@ export function createIndividualSubscriptionStatementHtml(data: {
           <td style="text-align: left; color: #b9404a;">${escapeHtml(formatMoney(ledger.totalDebit, ledger.primaryCurrency))}</td>
           <td style="text-align: left; color: #08735d;">${escapeHtml(formatMoney(ledger.totalCredit, ledger.primaryCurrency))}</td>
           <td style="text-align: left; color: #b45309;">${escapeHtml(formatMoney(ledger.totalDiscount, ledger.primaryCurrency))}</td>
-          <td style="text-align: left; color: ${ledger.finalBalance > 0 ? "#c2410c" : "#08735d"}; font-size: 13px;">${escapeHtml(formatMoney(ledger.finalBalance, ledger.primaryCurrency))}</td>
+          <td style="text-align: left; color: ${ledger.finalBalance > 0 ? "#c2410c" : "#08735d"}; font-size: 13px;">${ledger.finalBalance < 0 ? `له ${escapeHtml(formatMoney(Math.abs(ledger.finalBalance), ledger.primaryCurrency))}` : escapeHtml(formatMoney(ledger.finalBalance, ledger.primaryCurrency))}</td>
         </tr>
       </tfoot>
     </table>

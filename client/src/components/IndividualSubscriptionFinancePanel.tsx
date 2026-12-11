@@ -14,7 +14,7 @@ import { toast } from "sonner";
 type Account = { id: number; name: string; phone: string | null; status: "active" | "suspended" | "closed" };
 type Subscription = { id: number; name: string; status: "active" | "suspended" | "cancelled" };
 type Charge = { id: number; subscriptionId: number | null; description: string; currencyCode: string; amount: string; paidAmount: string; discountAmount: string; status: "unpaid" | "partial" | "paid" | "cancelled"; chargedAt: Date; notes: string | null };
-type Payment = { id: number; chargeId: number; currencyCode: string; amount: string; paymentDate: Date; notes: string | null };
+type Payment = { id: number; chargeId: number | null; currencyCode: string; amount: string; paymentDate: Date; notes: string | null };
 type Adjustment = { id: number; chargeId: number; currencyCode: string; amount: string; adjustmentDate: Date; notes: string | null };
 type Outstanding = { currencyCode: string; amount: string };
 
@@ -35,7 +35,7 @@ function chargeRemaining(charge: Charge) {
   return Math.max(0, Number(charge.amount) - Number(charge.paidAmount) - Number(charge.discountAmount));
 }
 
-export function IndividualSubscriptionFinancePanel({ account, subscriptions, charges, payments, adjustments = [], outstandingByCurrency }: { account: Account; subscriptions: Subscription[]; charges: Charge[]; payments: Payment[]; adjustments?: Adjustment[]; outstandingByCurrency: Outstanding[] }) {
+export function IndividualSubscriptionFinancePanel({ account, subscriptions, charges, payments, adjustments = [], outstandingByCurrency, creditByCurrency = [] }: { account: Account; subscriptions: Subscription[]; charges: Charge[]; payments: Payment[]; adjustments?: Adjustment[]; outstandingByCurrency: Outstanding[]; creditByCurrency?: Outstanding[] }) {
   const utils = trpc.useUtils();
   const whatsappSettingsQuery = trpc.accounting.whatsappSettings.useQuery();
   const [chargeOpen, setChargeOpen] = useState(false);
@@ -76,15 +76,22 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
   const refresh = async () => utils.accounting.individualSubscriptionAccountDetail.invalidate({ accountId: account.id });
   const createChargeMutation = trpc.accounting.createIndividualSubscriptionCharge.useMutation({
     onSuccess: async result => {
-      setRecentMessage({ action: "charge_added", description: chargeForm.description.trim() || "اشتراك إنترنت", amount: result.amount, currencyCode: result.currencyCode, dueAmount: result.amount });
+      const creditAppliedNum = Number((result as { creditApplied?: string }).creditApplied ?? 0);
+      const dueAfterCredit = Math.max(0, Number(result.amount) - Number(result.paidAmount)).toFixed(2);
+      const desc = chargeForm.notes.trim() || chargeForm.description.trim() || "اشتراك إنترنت";
+      setRecentMessage({ action: "charge_added", description: desc, amount: result.amount, currencyCode: result.currencyCode, dueAmount: dueAfterCredit });
       await refresh();
-      toast.success("تمت إضافة عملية مبلغ الاشتراك");
+      if (creditAppliedNum > 0) {
+        toast.success(`تمت إضافة المبلغ وخصم ${creditAppliedNum.toLocaleString("ar-YE")} تلقائياً من الرصيد السابق في الحساب`);
+      } else {
+        toast.success("تمت إضافة عملية مبلغ الاشتراك");
+      }
       setChargeOpen(false);
       openCustomMessage("charge_added", {
-        description: chargeForm.description.trim() || "اشتراك إنترنت",
+        description: desc,
         amount: result.amount,
         currencyCode: result.currencyCode,
-        dueAmount: result.amount,
+        dueAmount: dueAfterCredit,
       });
       setChargeForm({ subscriptionId: "", description: "اشتراك إنترنت", currencyCode: "YER", amount: "", notes: "" });
     },
@@ -105,15 +112,22 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
   const paymentMutation = trpc.accounting.recordIndividualSubscriptionPayment.useMutation({
     onSuccess: async result => {
       const charge = charges.find(item => item.id === Number(paymentForm.chargeId));
+      const creditAddedNum = Number((result as { creditAdded?: string }).creditAdded ?? 0);
       const remainingAfterPayment = Math.max(0, totalRemaining - Number(result.amount));
-      const dueAmount = charge
-        ? Math.max(0, chargeRemaining(charge) - Number(result.amount)).toFixed(2)
-        : remainingAfterPayment.toFixed(2);
+      const dueAmount = creditAddedNum > 0
+        ? "0.00"
+        : charge
+          ? Math.max(0, chargeRemaining(charge) - Number(result.amount)).toFixed(2)
+          : remainingAfterPayment.toFixed(2);
       const description = charge?.description ?? "اشتراك إنترنت";
 
       setRecentMessage({ action: "payment_received", description, amount: result.amount, currencyCode: result.currencyCode as "YER" | "SAR" | "USD", dueAmount });
       await refresh();
-      toast.success("تم إنشاء سند القبض وإيداع المبلغ في صندوق اشتراكات الأفراد");
+      if (creditAddedNum > 0) {
+        toast.success(`تم حفظ سند القبض وإيداع الزيادة (${creditAddedNum.toLocaleString("ar-YE")}) كرصيد له داخل الحساب`);
+      } else {
+        toast.success("تم إنشاء سند القبض وإيداع المبلغ في صندوق اشتراكات الأفراد");
+      }
       setPaymentOpen(false);
       openCustomMessage("payment_received", {
         description,
@@ -256,8 +270,25 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
 
   return <section className="overflow-hidden rounded-3xl border border-[#bcd9d2] bg-white shadow-sm">
     <div className="border-b border-[#dce8e5] bg-[#f4fbf8] p-4 sm:p-5">
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between"><div className="flex items-start gap-3"><span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-[#0a6372] text-white"><ReceiptText className="h-5 w-5" /></span><div><h2 className="font-extrabold text-[#083f4c]">عمليات الحساب</h2><p className="mt-1 max-w-2xl text-sm leading-6 text-slate-600">المبلغ الآجل يبقى على الحساب. سند القبض فقط يودع المال في صندوق اشتراكات الأفراد. الخصم يقلل المتبقي ولا يغير الصندوق.</p></div></div><div className="flex flex-wrap gap-2"><Button disabled={account.status === "closed"} onClick={() => setChargeOpen(true)} className="bg-[#0a6372] hover:bg-[#084e5a]"><Plus className="ml-2 h-4 w-4" />إضافة مبلغ</Button><Button disabled={account.status === "closed" || !openCharges.length} onClick={() => beginReceipt(null)} className="bg-[#08735d] hover:bg-[#075d4b]"><ReceiptText className="ml-2 h-4 w-4" />سند قبض</Button><Button type="button" variant="outline" onClick={() => setStatementOpen(true)} className="border-[#bcd9d2] text-[#0a6372] hover:bg-[#eff8f5]"><Printer className="ml-1.5 h-4 w-4" />كشف حساب (PDF)</Button><Button type="button" variant="outline" onClick={() => openCustomMessage("reminder")} className="border-amber-300 text-amber-800 hover:bg-amber-50"><MessageCircle className="ml-1.5 h-4 w-4" />مراسلة المشترك</Button></div></div>
-      <div className="mt-4 max-w-md rounded-2xl border border-[#d6e8e3] bg-white p-3"><p className="text-xs font-bold text-slate-500">المتبقي على الحساب</p><div className="mt-2 flex flex-wrap gap-2">{outstandingByCurrency.length ? outstandingByCurrency.map(row => <span key={row.currencyCode} className="rounded-lg bg-rose-50 px-2 py-1 text-sm font-extrabold text-rose-700">{row.amount} {currencyLabel[row.currencyCode as keyof typeof currencyLabel] ?? row.currencyCode}</span>) : <span className="text-sm font-bold text-[#08735d]">لا توجد مديونية</span>}</div></div>
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between"><div className="flex items-start gap-3"><span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-[#0a6372] text-white"><ReceiptText className="h-5 w-5" /></span><div><h2 className="font-extrabold text-[#083f4c]">عمليات الحساب</h2><p className="mt-1 max-w-2xl text-sm leading-6 text-slate-600">المبلغ الآجل يبقى على الحساب. سند القبض يودع المال في صندوق اشتراكات الأفراد، وأي مبلغ زائد يُحفظ كرصيد للمشترك ويُخصم تلقائياً عند إضافة اشتراك جديد.</p></div></div><div className="flex flex-wrap gap-2"><Button disabled={account.status === "closed"} onClick={() => setChargeOpen(true)} className="bg-[#0a6372] hover:bg-[#084e5a]"><Plus className="ml-2 h-4 w-4" />إضافة مبلغ</Button><Button disabled={account.status === "closed"} onClick={() => beginReceipt(null)} className="bg-[#08735d] hover:bg-[#075d4b]"><ReceiptText className="ml-2 h-4 w-4" />سند قبض</Button><Button type="button" variant="outline" onClick={() => setStatementOpen(true)} className="border-[#bcd9d2] text-[#0a6372] hover:bg-[#eff8f5]"><Printer className="ml-1.5 h-4 w-4" />كشف حساب (PDF)</Button><Button type="button" variant="outline" onClick={() => openCustomMessage("reminder")} className="border-amber-300 text-amber-800 hover:bg-amber-50"><MessageCircle className="ml-1.5 h-4 w-4" />مراسلة المشترك</Button></div></div>
+      <div className="mt-4 max-w-xl rounded-2xl border border-[#d6e8e3] bg-white p-3">
+        <p className="text-xs font-bold text-slate-500">رصيد الحساب</p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          {outstandingByCurrency.map(row => (
+            <span key={`due-${row.currencyCode}`} className="rounded-lg bg-rose-50 px-2.5 py-1 text-sm font-extrabold text-rose-700 ring-1 ring-rose-200">
+              عليه: {row.amount} {currencyLabel[row.currencyCode as keyof typeof currencyLabel] ?? row.currencyCode}
+            </span>
+          ))}
+          {creditByCurrency.map(row => (
+            <span key={`credit-${row.currencyCode}`} className="rounded-lg bg-emerald-50 px-2.5 py-1 text-sm font-extrabold text-emerald-700 ring-1 ring-emerald-200">
+              له رصيد: {row.amount} {currencyLabel[row.currencyCode as keyof typeof currencyLabel] ?? row.currencyCode}
+            </span>
+          ))}
+          {!outstandingByCurrency.length && !creditByCurrency.length ? (
+            <span className="text-sm font-bold text-[#08735d]">لا توجد مديونية</span>
+          ) : null}
+        </div>
+      </div>
     </div>
 
     {recentMessage ? <div className="flex flex-col gap-3 border-b border-[#dce8e5] bg-[#f0faf6] p-4 sm:flex-row sm:items-center sm:justify-between"><div className="flex items-start gap-3"><CheckCircle2 className="mt-0.5 h-5 w-5 text-[#08735d]" /><div><p className="font-extrabold text-[#083f4c]">{recentMessage.action === "payment_received" ? "تم إنشاء سند القبض" : "تمت إضافة عملية المبلغ"}</p><p className="mt-1 text-sm text-slate-600">يمكنك مراجعة وتعديل نص الرسالة قبل إرسالها إلى المشترك عبر واتساب.</p></div></div><Button onClick={() => openCustomMessage(recentMessage.action, recentMessage)} className="bg-[#25D366] font-bold text-white hover:bg-[#20ba59]"><MessageCircle className="ml-2 h-4 w-4" />مراجعة وتعديل رسالة واتساب</Button></div> : null}
