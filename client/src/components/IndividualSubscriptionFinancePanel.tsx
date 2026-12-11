@@ -7,7 +7,7 @@ import { trpc } from "@/lib/trpc";
 import { individualSubscriptionFinancialWhatsAppMessage, whatsappUrl } from "@/lib/whatsapp";
 import { IndividualSubscriptionStatementDialog } from "@/components/IndividualSubscriptionStatementDialog";
 import { IndividualSubscriptionMessageDialog, type MessagePresetKey } from "@/components/IndividualSubscriptionMessageDialog";
-import { BadgeMinus, CheckCircle2, CircleDollarSign, FileText, MessageCircle, Pencil, Plus, Printer, ReceiptText, Send } from "lucide-react";
+import { BadgeMinus, CheckCircle2, CircleDollarSign, FileText, MessageCircle, Pencil, Plus, Printer, ReceiptText, Send, Trash2 } from "lucide-react";
 import { FormEvent, useMemo, useState } from "react";
 import { toast } from "sonner";
 
@@ -41,6 +41,7 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
   const [chargeOpen, setChargeOpen] = useState(false);
   const [chargeEditOpen, setChargeEditOpen] = useState(false);
   const [paymentOpen, setPaymentOpen] = useState(false);
+  const [paymentEditOpen, setPaymentEditOpen] = useState(false);
   const [discountOpen, setDiscountOpen] = useState(false);
   const [discountEditOpen, setDiscountEditOpen] = useState(false);
   const [statementOpen, setStatementOpen] = useState(false);
@@ -49,6 +50,7 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
   const [chargeForm, setChargeForm] = useState({ subscriptionId: "", description: "اشتراك إنترنت", currencyCode: "YER" as "YER" | "SAR" | "USD", amount: "", notes: "" });
   const [chargeEditForm, setChargeEditForm] = useState({ id: 0, description: "", amount: "", chargedAt: "", notes: "" });
   const [paymentForm, setPaymentForm] = useState({ chargeId: "auto", amount: "", paymentDate: new Date().toISOString().slice(0, 10), notes: "" });
+  const [paymentEditForm, setPaymentEditForm] = useState({ id: 0, amount: "", paymentDate: "", notes: "" });
   const [discountForm, setDiscountForm] = useState({ chargeId: "", amount: "", notes: "" });
   const [discountEditForm, setDiscountEditForm] = useState({ id: 0, amount: "", adjustmentDate: "", notes: "" });
   const [recentMessage, setRecentMessage] = useState<{ action: "charge_added" | "payment_received"; description: string; amount: string; currencyCode: "YER" | "SAR" | "USD"; dueAmount?: string } | null>(null);
@@ -73,7 +75,12 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
     setMessageOpen(true);
   }
 
-  const refresh = async () => utils.accounting.individualSubscriptionAccountDetail.invalidate({ accountId: account.id });
+  const refresh = async () =>
+    Promise.all([
+      utils.accounting.individualSubscriptionAccountDetail.invalidate({ accountId: account.id }),
+      utils.accounting.individualSubscriptionAccounts.invalidate(),
+      utils.accounting.individualSubscriptionCash.invalidate(),
+    ]);
   const createChargeMutation = trpc.accounting.createIndividualSubscriptionCharge.useMutation({
     onSuccess: async result => {
       const creditAppliedNum = Number((result as { creditApplied?: string }).creditApplied ?? 0);
@@ -139,6 +146,21 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
     },
     onError: error => toast.error(error.message),
   });
+  const updatePaymentMutation = trpc.accounting.updateIndividualSubscriptionPayment.useMutation({
+    onSuccess: async () => {
+      await refresh();
+      toast.success("تم تعديل سند القبض وتحديث رصيد الحساب والصندوق");
+      setPaymentEditOpen(false);
+    },
+    onError: error => toast.error(error.message),
+  });
+  const deletePaymentMutation = trpc.accounting.deleteIndividualSubscriptionPayment.useMutation({
+    onSuccess: async () => {
+      await refresh();
+      toast.success("تم حذف سند القبض وتحديث رصيد الحساب والصندوق");
+    },
+    onError: error => toast.error(error.message),
+  });
   const discountMutation = trpc.accounting.createIndividualSubscriptionDiscount.useMutation({
     onSuccess: async () => {
       await refresh();
@@ -178,14 +200,22 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
     if (!chargeEditForm.id) return;
     updateChargeMutation.mutate({ accountId: account.id, chargeId: chargeEditForm.id, description: chargeEditForm.description, amount: chargeEditForm.amount, chargedAt: new Date(chargeEditForm.chargedAt), notes: chargeEditForm.notes || undefined });
   }
-  function submitPayment(event: FormEvent) {
-    event.preventDefault();
-    const cleanAmount = paymentForm.amount
+  function resolveInputDate(dateStr: string) {
+    const today = new Date().toISOString().slice(0, 10);
+    if (!dateStr || dateStr === today) return new Date();
+    return new Date(`${dateStr}T12:00:00`);
+  }
+  function normalizeInputAmount(raw: string) {
+    return raw
       .trim()
       .replace(/[,،\u066C\s]/g, "")
       .replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d).toString())
       .replace(/[۰-۹]/g, d => "۰۱۲۳۴۵۶۷۸۹".indexOf(d).toString())
       .replace(/[٫\u066B]/g, ".");
+  }
+  function submitPayment(event: FormEvent) {
+    event.preventDefault();
+    const cleanAmount = normalizeInputAmount(paymentForm.amount);
     if (!cleanAmount || Number(cleanAmount) <= 0) {
       toast.error("يرجى إدخال مبلغ صحيح أكبر من صفر");
       return;
@@ -197,9 +227,39 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
       accountId: account.id,
       chargeId: targetChargeId,
       amount: cleanAmount,
-      paymentDate: new Date(paymentForm.paymentDate || new Date()),
+      paymentDate: resolveInputDate(paymentForm.paymentDate),
       notes: paymentForm.notes.trim() || undefined,
     });
+  }
+  function submitPaymentEdit(event: FormEvent) {
+    event.preventDefault();
+    if (!paymentEditForm.id) return;
+    const cleanAmount = normalizeInputAmount(paymentEditForm.amount);
+    if (!cleanAmount || Number(cleanAmount) <= 0) {
+      toast.error("يرجى إدخال مبلغ صحيح أكبر من صفر");
+      return;
+    }
+    updatePaymentMutation.mutate({
+      accountId: account.id,
+      paymentId: paymentEditForm.id,
+      amount: cleanAmount,
+      paymentDate: resolveInputDate(paymentEditForm.paymentDate),
+      notes: paymentEditForm.notes.trim() || undefined,
+    });
+  }
+  function beginPaymentEdit(payment: Payment) {
+    setPaymentEditForm({
+      id: payment.id,
+      amount: payment.amount,
+      paymentDate: new Date(payment.paymentDate).toISOString().slice(0, 10),
+      notes: payment.notes ?? "",
+    });
+    setPaymentEditOpen(true);
+  }
+  function handleDeletePayment(payment: Payment) {
+    const currency = currencyLabel[payment.currencyCode as keyof typeof currencyLabel] ?? payment.currencyCode;
+    if (!window.confirm(`هل أنت متأكد من حذف سند القبض #${payment.id} بمبلغ ${payment.amount} ${currency}؟`)) return;
+    deletePaymentMutation.mutate({ accountId: account.id, paymentId: payment.id });
   }
   function submitDiscount(event: FormEvent) {
     event.preventDefault();
@@ -293,10 +353,65 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
 
     {recentMessage ? <div className="flex flex-col gap-3 border-b border-[#dce8e5] bg-[#f0faf6] p-4 sm:flex-row sm:items-center sm:justify-between"><div className="flex items-start gap-3"><CheckCircle2 className="mt-0.5 h-5 w-5 text-[#08735d]" /><div><p className="font-extrabold text-[#083f4c]">{recentMessage.action === "payment_received" ? "تم إنشاء سند القبض" : "تمت إضافة عملية المبلغ"}</p><p className="mt-1 text-sm text-slate-600">يمكنك مراجعة وتعديل نص الرسالة قبل إرسالها إلى المشترك عبر واتساب.</p></div></div><Button onClick={() => openCustomMessage(recentMessage.action, recentMessage)} className="bg-[#25D366] font-bold text-white hover:bg-[#20ba59]"><MessageCircle className="ml-2 h-4 w-4" />مراجعة وتعديل رسالة واتساب</Button></div> : null}
 
+    {payments.length ? (
+      <div className="border-b border-emerald-200 bg-emerald-50/60 p-4">
+        <h3 className="flex items-center gap-2 font-extrabold text-emerald-800">
+          <CheckCircle2 className="h-5 w-5" />
+          المبالغ المقبوضة — سندات القبض ({payments.length})
+        </h3>
+        <div className="mt-3 space-y-2">
+          {payments.map(payment => (
+            <div
+              key={payment.id}
+              className="flex flex-col gap-2 rounded-xl border border-emerald-200 bg-white/90 px-3.5 py-2.5 text-sm sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-extrabold text-emerald-900">
+                    مقبوض · سند #{payment.id} — {payment.amount} {currencyLabel[payment.currencyCode as keyof typeof currencyLabel] ?? payment.currencyCode}
+                  </span>
+                  {payment.chargeId === null ? (
+                    <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                      رصيد إضافي في الحساب
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-0.5 text-xs text-emerald-700">
+                  {new Date(payment.paymentDate).toLocaleDateString("ar-YE")}
+                  {payment.notes ? ` · ${payment.notes}` : ""}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={account.status === "closed"}
+                  onClick={() => beginPaymentEdit(payment)}
+                  className="h-8 border-emerald-600 bg-white text-emerald-800 hover:bg-emerald-50"
+                >
+                  <Pencil className="ml-1.5 h-3.5 w-3.5" />
+                  تعديل السند
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={account.status === "closed" || deletePaymentMutation.isPending}
+                  onClick={() => handleDeletePayment(payment)}
+                  className="h-8 border-rose-300 bg-white text-rose-700 hover:bg-rose-50"
+                >
+                  <Trash2 className="ml-1 h-3.5 w-3.5" />
+                  حذف
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    ) : null}
+
     <div className="divide-y divide-[#edf3f1]">{charges.length ? charges.map(charge => { const remaining = chargeRemaining(charge); const currency = currencyLabel[charge.currencyCode as keyof typeof currencyLabel] ?? charge.currencyCode; const isOpen = (charge.status === "unpaid" || charge.status === "partial") && remaining > 0; return <article key={charge.id} className="flex flex-col gap-4 p-4 sm:px-5"><div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between"><div className="flex min-w-0 items-start gap-3"><span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[#eff8f5] text-[#0a6372]"><ReceiptText className="h-5 w-5" /></span><div><div className="flex flex-wrap items-center gap-2"><h3 className="font-extrabold text-[#083f4c]">{charge.description}</h3><span className={`rounded-full px-2.5 py-1 text-xs font-bold ring-1 ${chargeStatusClass[charge.status]}`}>{chargeStatusLabel[charge.status]}</span></div><p className="mt-1 text-sm text-slate-600">المبلغ: <b>{charge.amount} {currency}</b> · المقبوض: <b>{charge.paidAmount} {currency}</b> · الخصم: <b>{charge.discountAmount} {currency}</b> · المتبقي: <b>{remaining.toFixed(2)} {currency}</b></p><p className="mt-1 text-xs text-slate-400">سجل في {new Date(charge.chargedAt).toLocaleDateString("ar-YE")}{charge.notes ? ` · ${charge.notes}` : ""}</p></div></div><Button size="sm" variant="outline" disabled={account.status === "closed"} onClick={() => beginChargeEdit(charge)} className="border-[#0a6372] text-[#0a6372] hover:bg-[#eff8f5]"><Pencil className="ml-1.5 h-4 w-4" />تعديل العملية</Button></div>{isOpen ? <div className="flex flex-wrap gap-2 border-t border-[#edf3f1] pt-3"><Button size="sm" onClick={() => beginReceipt(charge)} className="bg-[#08735d] hover:bg-[#075d4b]"><ReceiptText className="ml-1.5 h-4 w-4" />سند قبض</Button><Button size="sm" variant="outline" onClick={() => beginDiscount(charge)} className="border-amber-500 text-amber-700 hover:bg-amber-50"><BadgeMinus className="ml-1.5 h-4 w-4" />عملية خصم</Button><Button size="sm" variant="outline" onClick={() => openCustomMessage("reminder", { description: charge.description, amount: charge.amount, currencyCode: charge.currencyCode, dueAmount: remaining.toFixed(2) })} className="border-emerald-500 text-emerald-700 hover:bg-emerald-50"><MessageCircle className="ml-1.5 h-4 w-4" />تذكير بالسداد</Button></div> : null}</article>; }) : <div className="p-8 text-center"><CircleDollarSign className="mx-auto h-8 w-8 text-[#c39a39]" /><h3 className="mt-3 font-extrabold text-[#083f4c]">لا توجد عمليات بعد</h3><p className="mt-2 text-sm text-slate-500">أضف مبلغ الاشتراك أولاً، ثم سجّل سند القبض عند استلام المال.</p></div>}</div>
 
-    {payments.length ? <div className="border-t border-emerald-100 bg-emerald-50/50 p-4"><h3 className="flex items-center gap-2 font-extrabold text-emerald-800"><CheckCircle2 className="h-5 w-5" />المبالغ المقبوضة — سندات القبض</h3><div className="mt-3 space-y-2">{payments.slice(0, 5).map(payment => <div key={payment.id} className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm"><span className="font-extrabold text-emerald-800">مقبوض · سند #{payment.id} — {payment.amount} {currencyLabel[payment.currencyCode as keyof typeof currencyLabel] ?? payment.currencyCode}</span><span className="text-xs text-emerald-700">{new Date(payment.paymentDate).toLocaleDateString("ar-YE")}{payment.notes ? ` · ${payment.notes}` : ""}</span></div>)}</div></div> : null}
-    {adjustments.length ? <div className="border-t border-amber-200 bg-amber-50/60 p-4"><h3 className="flex items-center gap-2 font-extrabold text-amber-800"><BadgeMinus className="h-5 w-5" />عمليات الخصم</h3><div className="mt-3 space-y-2">{adjustments.slice(0, 5).map(adjustment => <div key={adjustment.id} className="flex flex-col gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm sm:flex-row sm:items-center sm:justify-between"><div><span className="font-extrabold text-amber-800">خصم · {adjustment.amount} {currencyLabel[adjustment.currencyCode as keyof typeof currencyLabel] ?? adjustment.currencyCode}</span><span className="mr-2 text-xs text-amber-700">{new Date(adjustment.adjustmentDate).toLocaleDateString("ar-YE")}{adjustment.notes ? ` · ${adjustment.notes}` : ""}</span></div><Button size="sm" variant="outline" disabled={account.status === "closed"} onClick={() => beginDiscountEdit(adjustment)} className="border-amber-500 bg-white text-amber-800 hover:bg-amber-100"><Pencil className="ml-1.5 h-3.5 w-3.5" />تعديل الخصم</Button></div>)}</div></div> : null}
+    {adjustments.length ? <div className="border-t border-amber-200 bg-amber-50/60 p-4"><h3 className="flex items-center gap-2 font-extrabold text-amber-800"><BadgeMinus className="h-5 w-5" />عمليات الخصم ({adjustments.length})</h3><div className="mt-3 space-y-2">{adjustments.map(adjustment => <div key={adjustment.id} className="flex flex-col gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm sm:flex-row sm:items-center sm:justify-between"><div><span className="font-extrabold text-amber-800">خصم · {adjustment.amount} {currencyLabel[adjustment.currencyCode as keyof typeof currencyLabel] ?? adjustment.currencyCode}</span><span className="mr-2 text-xs text-amber-700">{new Date(adjustment.adjustmentDate).toLocaleDateString("ar-YE")}{adjustment.notes ? ` · ${adjustment.notes}` : ""}</span></div><Button size="sm" variant="outline" disabled={account.status === "closed"} onClick={() => beginDiscountEdit(adjustment)} className="border-amber-500 bg-white text-amber-800 hover:bg-amber-100"><Pencil className="ml-1.5 h-3.5 w-3.5" />تعديل الخصم</Button></div>)}</div></div> : null}
 
     <Dialog open={chargeOpen} onOpenChange={setChargeOpen}>
       <DialogContent dir="rtl" className="max-h-[92vh] overflow-y-auto sm:max-w-md">
@@ -409,6 +524,62 @@ export function IndividualSubscriptionFinancePanel({ account, subscriptions, cha
               className="bg-[#08735d] font-bold hover:bg-[#075d4b]"
             >
               {paymentMutation.isPending ? "جارٍ الحفظ..." : "حفظ سند القبض"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+
+    <Dialog open={paymentEditOpen} onOpenChange={setPaymentEditOpen}>
+      <DialogContent dir="rtl" className="max-h-[92vh] overflow-y-auto sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="text-xl font-black text-[#083f4c]">تعديل سند القبض #{paymentEditForm.id}</DialogTitle>
+          <DialogDescription>
+            يمكنك تعديل المبلغ أو التاريخ أو الملاحظات وسيُحدَّث رصيد الحساب وصندوق اشتراكات الأفراد تلقائياً.
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={submitPaymentEdit} className="space-y-4 py-2">
+          <Field label="المبلغ">
+            <Input
+              required
+              autoFocus
+              inputMode="decimal"
+              value={paymentEditForm.amount}
+              onChange={event => setPaymentEditForm(current => ({ ...current, amount: event.target.value }))}
+              className="h-11 text-base font-extrabold text-[#083f4c]"
+            />
+          </Field>
+
+          <Field label="التاريخ">
+            <Input
+              required
+              type="date"
+              value={paymentEditForm.paymentDate}
+              onChange={event => setPaymentEditForm(current => ({ ...current, paymentDate: event.target.value }))}
+              className="h-11 font-medium text-slate-800"
+            />
+          </Field>
+
+          <Field label="الملاحظات (اختياري)">
+            <Textarea
+              value={paymentEditForm.notes}
+              onChange={event => setPaymentEditForm(current => ({ ...current, notes: event.target.value }))}
+              placeholder="اكتب ملاحظة أو بيان العملية هنا..."
+              rows={3}
+              className="text-sm font-medium"
+            />
+          </Field>
+
+          <DialogFooter className="gap-2 sm:gap-0 pt-2">
+            <Button type="button" variant="outline" onClick={() => setPaymentEditOpen(false)}>
+              إلغاء
+            </Button>
+            <Button
+              type="submit"
+              disabled={updatePaymentMutation.isPending || !paymentEditForm.amount}
+              className="bg-[#08735d] font-bold hover:bg-[#075d4b]"
+            >
+              {updatePaymentMutation.isPending ? "جارٍ الحفظ..." : "حفظ تعديل السند"}
             </Button>
           </DialogFooter>
         </form>

@@ -703,10 +703,10 @@ export async function getIndividualSubscriptionAccountDetail(accountId: number) 
   const db = await requireDb();
   const [account, serviceSubscriptions, charges, payments, adjustments] = await Promise.all([
     getIndividualSubscriptionAccount(db, accountId),
-    db.select().from(individualSubscriptions).where(eq(individualSubscriptions.accountId, accountId)).orderBy(desc(individualSubscriptions.createdAt)),
-    db.select().from(individualSubscriptionCharges).where(eq(individualSubscriptionCharges.accountId, accountId)).orderBy(desc(individualSubscriptionCharges.chargedAt)),
-    db.select().from(individualSubscriptionPayments).where(eq(individualSubscriptionPayments.accountId, accountId)).orderBy(desc(individualSubscriptionPayments.paymentDate)),
-    db.select().from(individualSubscriptionAdjustments).where(eq(individualSubscriptionAdjustments.accountId, accountId)).orderBy(desc(individualSubscriptionAdjustments.adjustmentDate)),
+    db.select().from(individualSubscriptions).where(eq(individualSubscriptions.accountId, accountId)).orderBy(desc(individualSubscriptions.createdAt), desc(individualSubscriptions.id)),
+    db.select().from(individualSubscriptionCharges).where(eq(individualSubscriptionCharges.accountId, accountId)).orderBy(desc(individualSubscriptionCharges.chargedAt), desc(individualSubscriptionCharges.id)),
+    db.select().from(individualSubscriptionPayments).where(eq(individualSubscriptionPayments.accountId, accountId)).orderBy(desc(individualSubscriptionPayments.paymentDate), desc(individualSubscriptionPayments.id)),
+    db.select().from(individualSubscriptionAdjustments).where(eq(individualSubscriptionAdjustments.accountId, accountId)).orderBy(desc(individualSubscriptionAdjustments.adjustmentDate), desc(individualSubscriptionAdjustments.id)),
   ]);
   const { outstandingByCurrency, creditByCurrency } = summarizeIndividualAccountBalances(charges, payments);
   return {
@@ -1139,6 +1139,172 @@ export async function recordIndividualSubscriptionPayment(
       amount: centsToMoney(amountCents),
       creditAdded: centsToMoney(creditAddedCents),
       currencyCode: primaryCurrency,
+    };
+  });
+}
+
+async function reconcileIndividualAccountCharges(tx: any, accountId: number, currencyCode: string) {
+  const [accountCharges, accountPayments] = await Promise.all([
+    tx
+      .select()
+      .from(individualSubscriptionCharges)
+      .where(
+        and(
+          eq(individualSubscriptionCharges.accountId, accountId),
+          eq(individualSubscriptionCharges.currencyCode, currencyCode),
+          ne(individualSubscriptionCharges.status, "cancelled"),
+        ),
+      )
+      .orderBy(asc(individualSubscriptionCharges.chargedAt), asc(individualSubscriptionCharges.id)),
+    tx
+      .select()
+      .from(individualSubscriptionPayments)
+      .where(
+        and(
+          eq(individualSubscriptionPayments.accountId, accountId),
+          eq(individualSubscriptionPayments.currencyCode, currencyCode),
+        ),
+      ),
+  ]);
+
+  let remainingPoolCents = (accountPayments as Array<any>).reduce<bigint>(
+    (sum, p) => sum + moneyToCents(p.amount),
+    0n,
+  );
+
+  for (const charge of accountCharges as Array<any>) {
+    const amountCents = moneyToCents(charge.amount);
+    const discountCents = moneyToCents(charge.discountAmount);
+    const netDueCents = amountCents > discountCents ? amountCents - discountCents : 0n;
+    const allocatedCents = remainingPoolCents < netDueCents ? remainingPoolCents : netDueCents;
+    remainingPoolCents -= allocatedCents;
+
+    const newPaidStr = centsToMoney(allocatedCents);
+    const newStatus = getIndividualChargeStatus(amountCents, allocatedCents, discountCents);
+
+    if (charge.paidAmount !== newPaidStr || charge.status !== newStatus) {
+      await tx
+        .update(individualSubscriptionCharges)
+        .set({ paidAmount: newPaidStr, status: newStatus })
+        .where(eq(individualSubscriptionCharges.id, charge.id));
+    }
+  }
+}
+
+export async function updateIndividualSubscriptionPayment(
+  userId: number,
+  input: { accountId: number; paymentId: number; amount: string; paymentDate: Date; notes?: string },
+) {
+  const newAmountCents = moneyToCents(input.amount);
+  if (newAmountCents <= 0n) throw new Error("أدخل مبلغ قبض أكبر من صفر");
+  const db = await requireDb();
+  return db.transaction(async tx => {
+    const account = await getIndividualSubscriptionAccount(tx, input.accountId);
+    if (account.status === "closed") throw new Error("لا يمكن تعديل سند قبض على حساب اشتراك مغلق");
+
+    const paymentRows = await tx
+      .select()
+      .from(individualSubscriptionPayments)
+      .where(
+        and(
+          eq(individualSubscriptionPayments.id, input.paymentId),
+          eq(individualSubscriptionPayments.accountId, input.accountId),
+        ),
+      )
+      .limit(1);
+    const payment = paymentRows[0];
+    if (!payment) throw new Error("سند القبض غير موجود في هذا الحساب");
+
+    const oldAmountCents = moneyToCents(payment.amount);
+    const deltaCents = newAmountCents - oldAmountCents;
+
+    await lockIndividualSubscriptionCashCurrencies(tx, [payment.currencyCode]);
+
+    await tx
+      .update(individualSubscriptionPayments)
+      .set({
+        amount: centsToMoney(newAmountCents),
+        paymentDate: input.paymentDate,
+        notes: input.notes?.trim() || null,
+      })
+      .where(eq(individualSubscriptionPayments.id, payment.id));
+
+    await tx
+      .update(individualSubscriptionCashMovements)
+      .set({
+        amount: centsToMoney(newAmountCents),
+        occurredAt: input.paymentDate,
+      })
+      .where(eq(individualSubscriptionCashMovements.sourcePaymentId, payment.id));
+
+    if (deltaCents !== 0n) {
+      await adjustIndividualSubscriptionCashBalance(tx, payment.currencyCode, deltaCents);
+    }
+
+    await reconcileIndividualAccountCharges(tx, input.accountId, payment.currencyCode);
+
+    await writeAudit(tx, userId, "update", "individual_subscription_payment", payment.id, {
+      accountId: input.accountId,
+      oldAmount: payment.amount,
+      amount: centsToMoney(newAmountCents),
+      currencyCode: payment.currencyCode,
+    });
+
+    return {
+      id: payment.id,
+      amount: centsToMoney(newAmountCents),
+      currencyCode: payment.currencyCode,
+    };
+  });
+}
+
+export async function deleteIndividualSubscriptionPayment(
+  userId: number,
+  input: { accountId: number; paymentId: number },
+) {
+  const db = await requireDb();
+  return db.transaction(async tx => {
+    const account = await getIndividualSubscriptionAccount(tx, input.accountId);
+    if (account.status === "closed") throw new Error("لا يمكن حذف سند قبض على حساب اشتراك مغلق");
+
+    const paymentRows = await tx
+      .select()
+      .from(individualSubscriptionPayments)
+      .where(
+        and(
+          eq(individualSubscriptionPayments.id, input.paymentId),
+          eq(individualSubscriptionPayments.accountId, input.accountId),
+        ),
+      )
+      .limit(1);
+    const payment = paymentRows[0];
+    if (!payment) throw new Error("سند القبض غير موجود في هذا الحساب");
+
+    const oldAmountCents = moneyToCents(payment.amount);
+    await lockIndividualSubscriptionCashCurrencies(tx, [payment.currencyCode]);
+
+    await tx
+      .delete(individualSubscriptionCashMovements)
+      .where(eq(individualSubscriptionCashMovements.sourcePaymentId, payment.id));
+
+    await tx
+      .delete(individualSubscriptionPayments)
+      .where(eq(individualSubscriptionPayments.id, payment.id));
+
+    await adjustIndividualSubscriptionCashBalance(tx, payment.currencyCode, -oldAmountCents);
+
+    await reconcileIndividualAccountCharges(tx, input.accountId, payment.currencyCode);
+
+    await writeAudit(tx, userId, "delete", "individual_subscription_payment", payment.id, {
+      accountId: input.accountId,
+      amount: payment.amount,
+      currencyCode: payment.currencyCode,
+    });
+
+    return {
+      id: payment.id,
+      deletedAmount: payment.amount,
+      currencyCode: payment.currencyCode,
     };
   });
 }

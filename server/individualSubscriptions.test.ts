@@ -4,6 +4,7 @@ import { auditLogs, cashBalances, cashMovements, contacts, currencies, individua
 const state = vi.hoisted(() => ({
   inserts: [] as Array<{ table: unknown; values: Record<string, unknown> }>,
   updates: [] as Array<{ table: unknown; values: Record<string, unknown> }>,
+  deletes: [] as Array<{ table: unknown }>,
   charge: { id: 501, accountId: 88, currencyCode: "YER", amount: "4000.00", paidAmount: "0.00", discountAmount: "0.00", description: "اشتراك إنترنت", chargedAt: new Date("2026-08-25T09:00:00Z"), notes: null, status: "unpaid" },
   charges: null as Array<Record<string, unknown>> | null,
   payments: [] as Array<Record<string, unknown>>,
@@ -44,20 +45,33 @@ vi.mock("./db", () => {
       set: (values: Record<string, unknown>) => ({
         where: async () => {
           state.updates.push({ table, values });
+          if (table === individualSubscriptionPayments && state.payments[0] && typeof values.amount === "string") {
+            state.payments[0] = { ...state.payments[0], ...values };
+          }
           return [{ affectedRows: 1 }];
         },
       }),
+    }),
+    delete: (table: unknown) => ({
+      where: async () => {
+        state.deletes.push({ table });
+        if (table === individualSubscriptionPayments) {
+          state.payments = [];
+        }
+        return [{ affectedRows: 1 }];
+      },
     }),
   };
   return { getDb: async () => db };
 });
 
-import { createIndividualSubscriptionAccount, createIndividualSubscriptionCharge, createIndividualSubscriptionDiscount, recordIndividualSubscriptionPayment, updateIndividualSubscriptionCharge } from "./accounting";
+import { createIndividualSubscriptionAccount, createIndividualSubscriptionCharge, createIndividualSubscriptionDiscount, deleteIndividualSubscriptionPayment, recordIndividualSubscriptionPayment, updateIndividualSubscriptionCharge, updateIndividualSubscriptionPayment } from "./accounting";
 
 describe("حسابات اشتراكات الأفراد المستقلة", () => {
   beforeEach(() => {
     state.inserts.splice(0);
     state.updates.splice(0);
+    state.deletes.splice(0);
     state.charges = null;
     state.payments = [];
     state.charge = { id: 501, accountId: 88, currencyCode: "YER", amount: "4000.00", paidAmount: "0.00", discountAmount: "0.00", description: "اشتراك إنترنت", chargedAt: new Date("2026-08-25T09:00:00Z"), notes: null, status: "unpaid" };
@@ -298,5 +312,64 @@ describe("حسابات اشتراكات الأفراد المستقلة", () => 
     // Must NOT create duplicate cash movements or payment rows since the 8,000 was already deposited
     expect(state.inserts.filter(row => row.table === individualSubscriptionPayments).length).toBe(0);
     expect(state.inserts.filter(row => row.table === individualSubscriptionCashMovements).length).toBe(0);
+  });
+
+  it("يعدل مبلغ سند القبض ويعيد تسوية حالة الاشتراك ورصيد الصندوق تلقائياً", async () => {
+    state.charges = [
+      {
+        id: 701,
+        accountId: 88,
+        currencyCode: "YER",
+        amount: "72000.00",
+        paidAmount: "72000.00",
+        discountAmount: "0.00",
+        description: "اشتراك همام",
+        chargedAt: new Date("2026-10-01T09:00:00Z"),
+        notes: null,
+        status: "paid",
+      },
+    ];
+    state.payments = [
+      { id: 901, accountId: 88, chargeId: 701, currencyCode: "YER", amount: "72000.00", paymentDate: new Date("2026-10-02T10:00:00Z"), notes: null },
+    ];
+
+    const res = await updateIndividualSubscriptionPayment(7, {
+      accountId: 88,
+      paymentId: 901,
+      amount: "50000",
+      paymentDate: new Date("2026-10-03T10:00:00Z"),
+      notes: "تعديل مبلغ سند القبض",
+    });
+
+    expect(res.amount).toBe("50000.00");
+    expect(state.updates.some(u => u.table === individualSubscriptionPayments && u.values.amount === "50000.00")).toBe(true);
+    expect(state.updates.some(u => u.table === individualSubscriptionCashMovements && u.values.amount === "50000.00")).toBe(true);
+    expect(state.updates.some(u => u.table === individualSubscriptionCharges && u.values.paidAmount === "50000.00" && u.values.status === "partial")).toBe(true);
+  });
+
+  it("يحذف سند القبض ويعيد الاشتراك إلى حالة آجل ويخصم المبلغ من الصندوق", async () => {
+    state.charges = [
+      {
+        id: 701,
+        accountId: 88,
+        currencyCode: "YER",
+        amount: "72000.00",
+        paidAmount: "72000.00",
+        discountAmount: "0.00",
+        description: "اشتراك همام",
+        chargedAt: new Date("2026-10-01T09:00:00Z"),
+        notes: null,
+        status: "paid",
+      },
+    ];
+    state.payments = [
+      { id: 901, accountId: 88, chargeId: 701, currencyCode: "YER", amount: "72000.00", paymentDate: new Date("2026-10-02T10:00:00Z"), notes: null },
+    ];
+
+    const res = await deleteIndividualSubscriptionPayment(7, { accountId: 88, paymentId: 901 });
+    expect(res.deletedAmount).toBe("72000.00");
+    expect(state.deletes.some(d => d.table === individualSubscriptionCashMovements)).toBe(true);
+    expect(state.deletes.some(d => d.table === individualSubscriptionPayments)).toBe(true);
+    expect(state.updates.some(u => u.table === individualSubscriptionCharges && u.values.paidAmount === "0.00" && u.values.status === "unpaid")).toBe(true);
   });
 });

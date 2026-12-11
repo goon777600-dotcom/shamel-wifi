@@ -44,6 +44,8 @@ import {
   listSubscriptions,
   restoreBackupSnapshot,
   recordIndividualSubscriptionPayment,
+  updateIndividualSubscriptionPayment,
+  deleteIndividualSubscriptionPayment,
   updateAccountCategory,
   updateContact,
   updateExpense,
@@ -310,6 +312,25 @@ export const appRouter = router({
         }),
       )
       .mutation(({ ctx, input }) => recordIndividualSubscriptionPayment(ctx.user.id, input)),
+    updateIndividualSubscriptionPayment: adminProcedure
+      .input(
+        z.object({
+          accountId: z.number().int().positive(),
+          paymentId: z.number().int().positive(),
+          amount: moneySchema,
+          paymentDate: dateSchema,
+          notes: z.string().trim().max(3000).optional(),
+        }),
+      )
+      .mutation(({ ctx, input }) => updateIndividualSubscriptionPayment(ctx.user.id, input)),
+    deleteIndividualSubscriptionPayment: adminProcedure
+      .input(
+        z.object({
+          accountId: z.number().int().positive(),
+          paymentId: z.number().int().positive(),
+        }),
+      )
+      .mutation(({ ctx, input }) => deleteIndividualSubscriptionPayment(ctx.user.id, input)),
     createAccountCategory: adminProcedure
       .input(
         z.object({
